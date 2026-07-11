@@ -1,0 +1,181 @@
+{
+  "name": "sushil-salesforce-inspector",
+  "displayName": "SFDX Inspector",
+  "description": "Inspect Salesforce data and metadata from VS Code — Data Export, Show All Data, Import, REST Explorer, Users, Org Limits, and more. Two themes including a dark developer theme.",
+  "version": "1.0.0",
+  "publisher": "sushilsalimath",
+  "author": {
+    "name": "Sushil Salimath"
+  },
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Other",
+    "Debuggers",
+    "Snippets"
+  ],
+  "keywords": [
+    "sfdx",
+    "sf",
+    "inspector",
+    "soql",
+    "salesforce",
+    "data export",
+    "apex",
+    "sushil"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./out/extension.js",
+  "icon": "media/icon.png",
+  "galleryBanner": {
+    "color": "#0d1117",
+    "theme": "dark"
+  },
+  "contributes": {
+    "commands": [
+      {
+        "command": "sushilSfInspector.open",
+        "title": "Open Inspector",
+        "category": "SFDX Inspector",
+        "icon": {
+          "light": "media/icon-light.svg",
+          "dark": "media/icon-dark.svg"
+        }
+      },
+      {
+        "command": "sushilSfInspector.dataExport",
+        "title": "Data Export (SOQL)",
+        "category": "SFDX Inspector"
+      },
+      {
+        "command": "sushilSfInspector.showAllData",
+        "title": "Show All Data",
+        "category": "SFDX Inspector"
+      },
+      {
+        "command": "sushilSfInspector.dataImport",
+        "title": "Data Import",
+        "category": "SFDX Inspector"
+      },
+      {
+        "command": "sushilSfInspector.restExplorer",
+        "title": "REST Explorer",
+        "category": "SFDX Inspector"
+      },
+      {
+        "command": "sushilSfInspector.refreshOrg",
+        "title": "Refresh Org Connection",
+        "category": "SFDX Inspector"
+      }
+    ],
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "sushilSfInspector",
+          "title": "SFDX Inspector",
+          "icon": "media/activitybar.svg"
+        }
+      ]
+    },
+    "views": {
+      "sushilSfInspector": [
+        {
+          "type": "webview",
+          "id": "sushilSfInspector.sidebar",
+          "name": "Inspector"
+        }
+      ]
+    },
+    "menus": {
+      "view/title": [
+        {
+          "command": "sushilSfInspector.open",
+          "when": "view == sushilSfInspector.sidebar",
+          "group": "navigation"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "sushilSfInspector.open"
+        },
+        {
+          "command": "sushilSfInspector.dataExport"
+        },
+        {
+          "command": "sushilSfInspector.showAllData"
+        },
+        {
+          "command": "sushilSfInspector.dataImport"
+        },
+        {
+          "command": "sushilSfInspector.restExplorer"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "SFDX Inspector",
+      "properties": {
+        "sushilSfInspector.targetOrg": {
+          "type": "string",
+          "default": "",
+          "description": "Salesforce CLI org alias to use. Leave empty to use the default org."
+        },
+        "sushilSfInspector.theme": {
+          "type": "string",
+          "enum": [
+            "dark",
+            "light",
+            "auto"
+          ],
+          "default": "dark",
+          "description": "Inspector UI theme. Dark is the developer theme. Auto follows VS Code."
+        },
+        "sushilSfInspector.apiVersion": {
+          "type": "string",
+          "default": "62.0",
+          "description": "Salesforce API version for REST and SOQL calls."
+        },
+        "sushilSfInspector.queryLimit": {
+          "type": "number",
+          "default": 2000,
+          "description": "Default LIMIT appended when a SOQL query has no LIMIT clause (0 = do not append)."
+        }
+      }
+    },
+    "keybindings": [
+      {
+        "command": "sushilSfInspector.open",
+        "key": "ctrl+shift+i",
+        "mac": "cmd+shift+i"
+      }
+    ]
+  },
+  "scripts": {
+    "vscode:prepublish": "npm run compile",
+    "compile": "tsc -p ./",
+    "watch": "tsc -watch -p ./",
+    "package": "vsce package --no-dependencies",
+    "lint": "tsc --noEmit",
+    "test:smoke": "node scripts/smoke-test.js",
+    "start": "node server/app.js",
+    "local": "node server/app.js"
+  },
+  "devDependencies": {
+    "@types/node": "^20.11.0",
+    "@types/vscode": "^1.85.0",
+    "@vscode/vsce": "^3.2.0",
+    "typescript": "^5.3.3"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/sushilsalimath/sushil-salesforce-inspector"
+  },
+  "bugs": {
+    "url": "https://github.com/sushilsalimath/sushil-salesforce-inspector/issues"
+  },
+  "homepage": "https://github.com/sushilsalimath/sushil-salesforce-inspector#readme"
+}

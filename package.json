@@ -1,8 +1,13 @@
 {
   "name": "sushil-salesforce-inspector",
   "displayName": "SFDX Inspector",
+<<<<<<< HEAD
   "description": "Open with Ctrl+Shift+I (Cmd+Shift+I on Mac). SOQL Export, Import with production write locks, REST Explorer, and Org Live Heat Map — real-time async/flow/failure war-room inside the editor.",
   "version": "1.2.0",
+=======
+  "description": "Inspect Salesforce data and metadata from VS Code — Data Export, Show All Data, Import, REST Explorer, Users, Org Limits, and more. Two themes including a dark developer theme.",
+  "version": "1.0.0",
+>>>>>>> bf81db3f05ead67e8cbbb1a9944fab9d4ffd1745
   "publisher": "sushilsalimath",
   "author": {
     "name": "Sushil Salimath"
@@ -13,8 +18,13 @@
   },
   "categories": [
     "Other",
+<<<<<<< HEAD
     "Visualization",
     "Testing"
+=======
+    "Debuggers",
+    "Snippets"
+>>>>>>> bf81db3f05ead67e8cbbb1a9944fab9d4ffd1745
   ],
   "keywords": [
     "sfdx",
@@ -24,11 +34,14 @@
     "salesforce",
     "data export",
     "apex",
+<<<<<<< HEAD
     "heat map",
     "async apex",
     "event monitoring",
     "org monitor",
     "batch apex",
+=======
+>>>>>>> bf81db3f05ead67e8cbbb1a9944fab9d4ffd1745
     "sushil"
   ],
   "activationEvents": [
@@ -52,11 +65,14 @@
         }
       },
       {
+<<<<<<< HEAD
         "command": "sushilSfInspector.openHeatMap",
         "title": "Org Live Heat Map",
         "category": "SFDX Inspector"
       },
       {
+=======
+>>>>>>> bf81db3f05ead67e8cbbb1a9944fab9d4ffd1745
         "command": "sushilSfInspector.dataExport",
         "title": "Data Export (SOQL)",
         "category": "SFDX Inspector"
@@ -106,11 +122,14 @@
           "command": "sushilSfInspector.open",
           "when": "view == sushilSfInspector.sidebar",
           "group": "navigation"
+<<<<<<< HEAD
         },
         {
           "command": "sushilSfInspector.openHeatMap",
           "when": "view == sushilSfInspector.sidebar",
           "group": "navigation"
+=======
+>>>>>>> bf81db3f05ead67e8cbbb1a9944fab9d4ffd1745
         }
       ],
       "commandPalette": [
@@ -118,9 +137,12 @@
           "command": "sushilSfInspector.open"
         },
         {
+<<<<<<< HEAD
           "command": "sushilSfInspector.openHeatMap"
         },
         {
+=======
+>>>>>>> bf81db3f05ead67e8cbbb1a9944fab9d4ffd1745
           "command": "sushilSfInspector.dataExport"
         },
         {
@@ -150,7 +172,11 @@
             "auto"
           ],
           "default": "dark",
+<<<<<<< HEAD
           "description": "Inspector UI theme. Dark is the developer theme. Auto follows the editor."
+=======
+          "description": "Inspector UI theme. Dark is the developer theme. Auto follows VS Code."
+>>>>>>> bf81db3f05ead67e8cbbb1a9944fab9d4ffd1745
         },
         "sushilSfInspector.apiVersion": {
           "type": "string",
@@ -161,11 +187,14 @@
           "type": "number",
           "default": 2000,
           "description": "Default LIMIT appended when a SOQL query has no LIMIT clause (0 = do not append)."
+<<<<<<< HEAD
         },
         "sushilSfInspector.allowWritesOnProduction": {
           "type": "boolean",
           "default": false,
           "description": "When false (default), Data Import cannot write to production orgs. When true, production writes still require typing the org alias to confirm."
+=======
+>>>>>>> bf81db3f05ead67e8cbbb1a9944fab9d4ffd1745
         }
       }
     },
@@ -174,11 +203,14 @@
         "command": "sushilSfInspector.open",
         "key": "ctrl+shift+i",
         "mac": "cmd+shift+i"
+<<<<<<< HEAD
       },
       {
         "command": "sushilSfInspector.openHeatMap",
         "key": "ctrl+shift+h",
         "mac": "cmd+shift+h"
+=======
+>>>>>>> bf81db3f05ead67e8cbbb1a9944fab9d4ffd1745
       }
     ]
   },

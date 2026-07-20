@@ -1,0 +1,1887 @@
+(/* SFDX Inspector webview */ () => {
+  const isLocal =
+    typeof acquireVsCodeApi !== "function" ||
+    document.getElementById("app")?.dataset.mode === "local";
+  const vscode = isLocal
+    ? null
+    : acquireVsCodeApi();
+  const app = document.getElementById("app");
+  const ZOOM_MIN = 75;
+  const ZOOM_MAX = 150;
+  const ZOOM_STEP = 10;
+  const ZOOM_KEY = "sushilSfInspector.zoom";
+  const NAV_WIDTH_KEY = "sushilSfInspector.navWidth";
+  const NAV_WIDTH_DEFAULT = 260;
+  const NAV_WIDTH_MIN = 180;
+  const NAV_WIDTH_MAX = 480;
+  const QUERY_HISTORY_KEY = "sushilSfInspector.queryHistory";
+  const QUERY_HISTORY_MAX = 10;
+
+  function loadZoom() {
+    const saved = localStorage.getItem(ZOOM_KEY);
+    const n = saved ? parseInt(saved, 10) : 100;
+    return Number.isFinite(n) ? Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, n)) : 100;
+  }
+
+  function loadNavWidth() {
+    const saved = localStorage.getItem(NAV_WIDTH_KEY);
+    const n = saved ? parseInt(saved, 10) : NAV_WIDTH_DEFAULT;
+    return Number.isFinite(n)
+      ? Math.min(NAV_WIDTH_MAX, Math.max(NAV_WIDTH_MIN, n))
+      : NAV_WIDTH_DEFAULT;
+  }
+
+  function applyNavWidth() {
+    app.style.setProperty("--nav-width", `${state.navWidth}px`);
+    localStorage.setItem(NAV_WIDTH_KEY, String(state.navWidth));
+  }
+
+  function setNavWidth(next) {
+    state.navWidth = Math.min(NAV_WIDTH_MAX, Math.max(NAV_WIDTH_MIN, Math.round(next)));
+    applyNavWidth();
+  }
+
+  function loadQueryHistory() {
+    try {
+      const raw = localStorage.getItem(QUERY_HISTORY_KEY);
+      const list = raw ? JSON.parse(raw) : [];
+      if (!Array.isArray(list)) return [];
+      return list
+        .filter((h) => h && typeof h.soql === "string")
+        .slice(0, QUERY_HISTORY_MAX)
+        .map((h) => ({
+          id: h.id || `q${h.at || Date.now()}`,
+          soql: h.soql,
+          tag: String(h.tag || "").trim() || "Untitled",
+          at: h.at || Date.now(),
+        }));
+    } catch {
+      return [];
+    }
+  }
+
+  function persistQueryHistory() {
+    localStorage.setItem(QUERY_HISTORY_KEY, JSON.stringify(state.queryHistory));
+  }
+
+  function normalizeSoql(s) {
+    return String(s || "")
+      .replace(/\s+/g, " ")
+      .trim()
+      .toLowerCase();
+  }
+
+  function guessQueryTag(soql) {
+    const fromObj = (soql.match(/\bfrom\s+([a-zA-Z0-9_]+)/i) || [])[1];
+    return fromObj || "Untitled";
+  }
+
+  function saveQueryToHistory(soql, tag) {
+    const trimmed = String(soql || "").trim();
+    if (!trimmed) return;
+    const key = normalizeSoql(trimmed);
+    const existingIdx = state.queryHistory.findIndex((h) => normalizeSoql(h.soql) === key);
+    const prior = existingIdx >= 0 ? state.queryHistory[existingIdx] : null;
+    const entry = {
+      id: prior?.id || `q${Date.now()}`,
+      soql: trimmed,
+      tag: String(tag || "").trim() || prior?.tag || guessQueryTag(trimmed),
+      at: Date.now(),
+    };
+    if (existingIdx >= 0) state.queryHistory.splice(existingIdx, 1);
+    state.queryHistory.unshift(entry);
+    if (state.queryHistory.length > QUERY_HISTORY_MAX) {
+      state.queryHistory.length = QUERY_HISTORY_MAX;
+    }
+    persistQueryHistory();
+  }
+
+  function updateHistoryTag(id, tag) {
+    const item = state.queryHistory.find((h) => h.id === id);
+    if (!item) return;
+    item.tag = String(tag || "").trim() || guessQueryTag(item.soql);
+    persistQueryHistory();
+  }
+
+  function removeHistoryItem(id) {
+    state.queryHistory = state.queryHistory.filter((h) => h.id !== id);
+    persistQueryHistory();
+  }
+
+  function snippetSoql(soql, max = 72) {
+    const one = String(soql || "").replace(/\s+/g, " ").trim();
+    return one.length > max ? `${one.slice(0, max - 1)}…` : one;
+  }
+
+  function applyZoom() {
+    document.body.style.zoom = state.zoom / 100;
+    localStorage.setItem(ZOOM_KEY, String(state.zoom));
+  }
+
+  function setZoom(next) {
+    state.zoom = Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, next));
+    applyZoom();
+    const label = document.getElementById("zoomLevel");
+    const zoomOut = document.getElementById("zoomOut");
+    const zoomIn = document.getElementById("zoomIn");
+    if (label) label.textContent = `${state.zoom}%`;
+    if (zoomOut) zoomOut.disabled = state.zoom <= ZOOM_MIN;
+    if (zoomIn) zoomIn.disabled = state.zoom >= ZOOM_MAX;
+  }
+
+  const state = {
+    tab: app?.dataset.initialTab || "home",
+    theme: app?.dataset.theme || "dark",
+    zoom: loadZoom(),
+    navWidth: loadNavWidth(),
+    org: null,
+    orgs: [],
+    exportTabs: [{ id: 1, name: "Query 1", soql: "SELECT Id, Name FROM Account LIMIT 20", result: null }],
+    activeExport: 1,
+    objects: null,
+    fieldCache: {},
+    suggestKind: null,
+    suggestItems: [],
+    suggestIndex: 0,
+    selectedObject: null,
+    describe: null,
+    showAll: null,
+    users: null,
+    orgInfo: null,
+    importPreview: null,
+    restResult: null,
+    resultFilter: "",
+    activityLog: [],
+    soqlCollapsed: false,
+    navCollapsed: false,
+    queryHistory: loadQueryHistory(),
+    queryTagDraft: "",
+    historyOpen: false,
+    pending: {},
+    error: null,
+  };
+
+  function pushLog(message, level = "info") {
+    const ts = new Date().toLocaleTimeString();
+    state.activityLog.unshift({ ts, message, level });
+    if (state.activityLog.length > 80) state.activityLog.length = 80;
+    const el = document.getElementById("activityLog");
+    if (el) renderActivityLog(el);
+  }
+
+  function renderActivityLog(el) {
+    if (!el) return;
+    if (!state.activityLog.length) {
+      el.innerHTML = `<div class="log-empty">No activity yet</div>`;
+      return;
+    }
+    el.innerHTML = state.activityLog
+      .map(
+        (e) =>
+          `<div class="log-line log-${esc(e.level)}"><span class="log-ts">${esc(e.ts)}</span><span class="log-msg">${esc(e.message)}</span></div>`
+      )
+      .join("");
+  }
+
+  let reqSeq = 0;
+  function request(type, payload) {
+    const requestId = `r${++reqSeq}`;
+    if (isLocal) {
+      return fetch("/api/message", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ type, payload, requestId }),
+      })
+        .then((r) => r.json())
+        .then((msg) => {
+          if (msg.error) throw new Error(msg.error);
+          if (type === "exportCsv" && msg.data?.csv) {
+            const blob = new Blob([msg.data.csv], { type: "text/csv" });
+            const a = document.createElement("a");
+            a.href = URL.createObjectURL(blob);
+            a.download = payload?.filename || "soql-export.csv";
+            a.click();
+            URL.revokeObjectURL(a.href);
+          }
+          if (type === "copyText" && payload?.text != null) {
+            return navigator.clipboard.writeText(String(payload.text)).then(() => msg.data);
+          }
+          if (type === "openExternal" && payload?.url) {
+            window.open(payload.url, "_blank");
+          }
+          return msg.data;
+        });
+    }
+    return new Promise((resolve, reject) => {
+      state.pending[requestId] = { resolve, reject };
+      vscode.postMessage({ type, payload, requestId });
+    });
+  }
+
+  window.addEventListener("message", (event) => {
+    const msg = event.data;
+    if (msg.type === "navigate" && msg.tab) {
+      state.tab = msg.tab;
+      render();
+      return;
+    }
+    if (msg.requestId && state.pending[msg.requestId]) {
+      const { resolve, reject } = state.pending[msg.requestId];
+      delete state.pending[msg.requestId];
+      if (msg.error) {
+        reject(new Error(msg.error));
+      } else {
+        resolve(msg.data);
+      }
+    }
+  });
+
+  function esc(s) {
+    return String(s ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function setTheme(theme) {
+    state.theme = theme;
+    document.documentElement.setAttribute("data-theme", theme);
+    app.dataset.theme = theme;
+  }
+
+  const titles = {
+    home: "Inspector Home",
+    export: "Data Export",
+    import: "Data Import",
+    showAll: "Show All Data",
+    objects: "Objects & Fields",
+    users: "Users",
+    rest: "REST Explorer",
+    org: "Org & Limits",
+    shortcuts: "Setup Shortcuts",
+  };
+
+  function render() {
+    const orgLabel = state.org
+      ? `${state.org.alias || "org"} · ${state.org.username}`
+      : "Not connected";
+    const orgCount = (state.orgs || []).length;
+    const orgOptions = (state.orgs || [])
+      .map(
+        (o) =>
+          `<option value="${esc(o.alias)}" ${
+            state.org && (state.org.alias === o.alias || state.org.username === o.username)
+              ? "selected"
+              : ""
+          }>${esc(o.alias)}${o.isDefault ? " ★" : ""}${o.isSandbox ? " · sandbox" : " · prod"} — ${esc(o.username)}</option>`
+      )
+      .join("");
+
+    app.innerHTML = `
+      <aside class="nav ${state.navCollapsed ? "nav-collapsed" : ""}">
+        <div class="brand">
+          <div class="logo-mark">SF</div>
+          <div>
+            <div class="brand-title">SFDX Inspector</div>
+            <div class="brand-sub">${esc(orgLabel)}</div>
+          </div>
+        </div>
+        <div class="nav-menu-header">
+          <span class="nav-menu-label">${state.navCollapsed ? "Menu" : "Navigation"}</span>
+          <button type="button" class="collapse-toggle" id="toggleNav">
+            ${state.navCollapsed ? "▸ Expand" : "Collapse ▴"}
+          </button>
+        </div>
+        <div class="nav-links">
+          ${navBtn("home", "Home")}
+          ${navBtn("export", "Data Export")}
+          ${navBtn("import", "Data Import")}
+          ${navBtn("showAll", "Show All Data")}
+          ${navBtn("objects", "Objects")}
+          ${navBtn("users", "Users")}
+          ${navBtn("rest", "REST Explorer")}
+          ${navBtn("org", "Org & Limits")}
+          ${navBtn("shortcuts", "Shortcuts")}
+          <button type="button" class="nav-btn heat-nav" id="navHeatMap">Org Live Heat Map</button>
+        </div>
+        <div class="activity-panel">
+          <div class="activity-head">
+            <span>Activity / Trace</span>
+            <button type="button" class="collapse-toggle" id="clearLog" title="Clear log">Clear</button>
+          </div>
+          <div class="activity-log" id="activityLog"></div>
+        </div>
+        <div class="nav-foot">
+          <div class="theme-toggle">
+            <button data-theme-set="dark" class="${state.theme === "dark" ? "active" : ""}">Dark</button>
+            <button data-theme-set="light" class="${state.theme === "light" ? "active" : ""}">Light</button>
+          </div>
+        </div>
+      </aside>
+      <div
+        class="nav-resizer"
+        id="navResizer"
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="Resize sidebar"
+        title="Drag to resize · double-click to reset"
+      ></div>
+      <section class="main">
+        <div class="topbar">
+          <h1>${titles[state.tab] || "Inspector"}</h1>
+          <div class="topbar-actions org-bar">
+            <div class="zoom-controls" title="Zoom in / out">
+              <button type="button" class="zoom-btn" id="zoomOut" aria-label="Zoom out" ${state.zoom <= ZOOM_MIN ? "disabled" : ""}>−</button>
+              <span class="zoom-level" id="zoomLevel">${state.zoom}%</span>
+              <button type="button" class="zoom-btn" id="zoomIn" aria-label="Zoom in" ${state.zoom >= ZOOM_MAX ? "disabled" : ""}>+</button>
+            </div>
+            <span class="org-count-badge" title="Salesforce CLI authenticated orgs">${orgCount} org${orgCount === 1 ? "" : "s"}</span>
+            <label class="org-picker-label">Target org</label>
+            <select id="orgSelect" class="org-select" title="Choose authenticated org">
+              ${orgOptions || '<option value="">No orgs — run sf org login web</option>'}
+            </select>
+            <span class="status" id="connStatus">${state.org ? "Connected" : "Disconnected"}</span>
+            <button class="btn secondary" id="btnRefresh"><span id="btnRefreshLabel">Refresh Orgs</span></button>
+          </div>
+        </div>
+        <div class="content" id="content">${renderTab()}</div>
+      </section>
+    `;
+
+    bindCommon();
+    bindTab();
+    renderActivityLog(document.getElementById("activityLog"));
+  }
+
+  function navBtn(id, label) {
+    return `<button data-nav="${id}" class="${state.tab === id ? "active" : ""}">${label}</button>`;
+  }
+
+  function openHeatMapFromUi() {
+    try {
+      vscode.postMessage({ type: "openHeatMap" });
+      pushLog("Opening Org Live Heat Map…", "ok");
+    } catch (e) {
+      showError(e.message || "Could not open Heat Map");
+    }
+  }
+
+  function bindCommon() {
+    app.querySelectorAll("[data-nav]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const tab = btn.getAttribute("data-nav");
+        if (tab === "heatmap") {
+          openHeatMapFromUi();
+          return;
+        }
+        state.tab = tab;
+        state.error = null;
+        pushLog(`Open ${state.tab}`);
+        render();
+        onTabEnter();
+      });
+    });
+    document.getElementById("navHeatMap")?.addEventListener("click", openHeatMapFromUi);
+    app.querySelectorAll("[data-theme-set]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const theme = btn.getAttribute("data-theme-set");
+        try {
+          await request("setTheme", { theme });
+          setTheme(theme);
+          render();
+        } catch (e) {
+          showError(e.message);
+        }
+      });
+    });
+    document.getElementById("zoomOut")?.addEventListener("click", () => setZoom(state.zoom - ZOOM_STEP));
+    document.getElementById("zoomIn")?.addEventListener("click", () => setZoom(state.zoom + ZOOM_STEP));
+    const orgSelect = document.getElementById("orgSelect");
+    if (orgSelect) {
+      orgSelect.addEventListener("change", async () => {
+        try {
+          pushLog(`Switching org → ${orgSelect.value}`);
+          state.org = await request("setOrg", { alias: orgSelect.value });
+          state.objects = null;
+          state.fieldCache = {};
+          state.orgInfo = null;
+          pushLog(`Org ready: ${state.org.alias || state.org.username}`, "ok");
+          render();
+          onTabEnter();
+          const status = document.getElementById("connStatus");
+          if (status) {
+            status.textContent = `Using ${state.org.alias || state.org.username}`;
+            status.className = "status ok";
+          }
+        } catch (e) {
+          showError(e.message);
+        }
+      });
+    }
+    document.getElementById("btnRefresh")?.addEventListener("click", async () => {
+      const btn = document.getElementById("btnRefresh");
+      const label = document.getElementById("btnRefreshLabel");
+      const status = document.getElementById("connStatus");
+      if (btn) btn.classList.add("loading");
+      if (label) label.innerHTML = `<span class="spinner"></span>Refreshing…`;
+      if (status) {
+        status.innerHTML = `<span class="spinner"></span>Loading orgs…`;
+        status.className = "status";
+      }
+      pushLog("Refreshing authenticated orgs…");
+      try {
+        const data = await request("ready");
+        state.org = data.org;
+        state.orgs = data.orgs || [];
+        if (state.org?.alias || state.org?.username) {
+          state.org = await request("refreshOrg");
+        }
+        state.objects = null;
+        state.fieldCache = {};
+        pushLog(`Loaded ${state.orgs.length} orgs · active ${state.org?.alias || "default"}`, "ok");
+        render();
+        onTabEnter();
+        const s2 = document.getElementById("connStatus");
+        if (s2) {
+          s2.textContent = `Ready · ${state.orgs.length} orgs · ${state.org?.alias || "default"}`;
+          s2.className = "status ok";
+        }
+      } catch (e) {
+        if (btn) btn.classList.remove("loading");
+        if (label) label.textContent = "Refresh Orgs";
+        if (status) {
+          status.textContent = "Refresh failed";
+          status.className = "status err";
+        }
+        showError(e.message);
+      }
+    });
+    document.getElementById("clearLog")?.addEventListener("click", () => {
+      state.activityLog = [];
+      renderActivityLog(document.getElementById("activityLog"));
+      pushLog("Log cleared", "info");
+    });
+    document.getElementById("toggleNav")?.addEventListener("click", () => {
+      state.navCollapsed = !state.navCollapsed;
+      pushLog(state.navCollapsed ? "Navigation collapsed" : "Navigation expanded");
+      render();
+    });
+    bindNavResizer();
+  }
+
+  function bindNavResizer() {
+    const resizer = document.getElementById("navResizer");
+    if (!resizer) return;
+
+    const onMove = (e) => {
+      const clientX = e.touches ? e.touches[0].clientX : e.clientX;
+      const nav = document.querySelector(".nav");
+      if (!nav) return;
+      const rect = nav.getBoundingClientRect();
+      const scale = rect.width / (nav.offsetWidth || 1) || 1;
+      setNavWidth((clientX - rect.left) / scale);
+    };
+    const onUp = () => {
+      document.body.classList.remove("nav-resizing");
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+      window.removeEventListener("touchmove", onMove);
+      window.removeEventListener("touchend", onUp);
+    };
+
+    resizer.addEventListener("mousedown", (e) => {
+      e.preventDefault();
+      document.body.classList.add("nav-resizing");
+      window.addEventListener("mousemove", onMove);
+      window.addEventListener("mouseup", onUp);
+    });
+    resizer.addEventListener("touchstart", (e) => {
+      if (!e.touches?.[0]) return;
+      document.body.classList.add("nav-resizing");
+      window.addEventListener("touchmove", onMove, { passive: true });
+      window.addEventListener("touchend", onUp);
+    }, { passive: true });
+    resizer.addEventListener("dblclick", () => {
+      setNavWidth(NAV_WIDTH_DEFAULT);
+      pushLog(`Sidebar reset to ${NAV_WIDTH_DEFAULT}px`);
+    });
+  }
+
+  function showError(msg) {
+    state.error = msg;
+    pushLog(msg, "error");
+    const c = document.getElementById("content");
+    if (c && !c.querySelector(".banner.error")) {
+      c.insertAdjacentHTML(
+        "afterbegin",
+        `<div class="banner error">${esc(msg)}</div>`
+      );
+    }
+  }
+
+  function renderTab() {
+    const err = state.error
+      ? `<div class="banner error">${esc(state.error)}</div>`
+      : "";
+    switch (state.tab) {
+      case "home":
+        return err + renderHome();
+      case "export":
+        return err + renderExport();
+      case "import":
+        return err + renderImport();
+      case "showAll":
+        return err + renderShowAll();
+      case "objects":
+        return err + renderObjects();
+      case "users":
+        return err + renderUsers();
+      case "rest":
+        return err + renderRest();
+      case "org":
+        return err + renderOrg();
+      case "shortcuts":
+        return err + renderShortcuts();
+      default:
+        return err + renderHome();
+    }
+  }
+
+  function renderHome() {
+    const cards = [
+      ["heatmap", "Org Live Heat Map", "Real-time org pulse: async Apex, flows, failures, reliability — war-room view."],
+      ["export", "Data Export", "Run SOQL with multi-tabs, results grid, and CSV export."],
+      ["import", "Data Import", "Insert, update, upsert, or delete records from CSV (prod writes locked by default)."],
+      ["showAll", "Show All Data", "Paste a record Id and inspect every field value."],
+      ["objects", "Objects", "Browse sObjects and field metadata like describe."],
+      ["users", "Users", "Search users, profiles, and roles quickly."],
+      ["rest", "REST Explorer", "Call any Salesforce REST endpoint with auth handled."],
+      ["org", "Org & Limits", "Org identity, API version, and governor limits."],
+      ["shortcuts", "Shortcuts", "Jump to Setup pages in the browser."],
+    ];
+    return `
+      <div class="banner info">Developer productivity toolkit for Salesforce — SFDX Inspector. Uses your Salesforce CLI authenticated orgs. Production Data Import is blocked unless you explicitly allow it in Settings.</div>
+      <div class="home-grid">
+        ${cards
+          .map(
+            ([id, title, desc]) =>
+              `<div class="card ${id === "heatmap" ? "card-hero" : ""}" data-nav="${id}"><h3>${title}</h3><p>${desc}</p></div>`
+          )
+          .join("")}
+      </div>
+    `;
+  }
+
+  function renderExport() {
+    const tab = state.exportTabs.find((t) => t.id === state.activeExport) || state.exportTabs[0];
+    const result = tab.result;
+    const filtered = result ? filterRecords(result.records, state.resultFilter) : [];
+    const filterVal = esc(state.resultFilter || "");
+    return `
+      <div class="stack">
+        <div class="tabs-row">
+          <div class="tabs">
+            ${state.exportTabs
+              .map(
+                (t) =>
+                  `<div class="tab-chip ${t.id === state.activeExport ? "active" : ""}">
+                    <button type="button" class="tab-label" data-ex-tab="${t.id}">${esc(t.name)}</button>
+                    <button type="button" class="tab-close" data-close-tab="${t.id}" title="Close ${esc(t.name)}" ${state.exportTabs.length <= 1 ? "disabled" : ""}>×</button>
+                  </div>`
+              )
+              .join("")}
+            <button type="button" class="tab" id="addExportTab" title="New query tab">+</button>
+          </div>
+          <button type="button" class="collapse-toggle workspace-toggle" id="toggleSoql" title="Collapse or expand SOQL workspace">
+            ${state.soqlCollapsed ? "▸ Expand SOQL workspace" : "Collapse SOQL workspace ▴"}
+          </button>
+          ${renderQueryHistoryPicklist()}
+        </div>
+        ${
+          state.soqlCollapsed
+            ? `<textarea id="soqlInput" style="display:none">${esc(tab.soql)}</textarea>`
+            : `<div class="panel stack soql-panel" id="soqlPanel">
+          <div class="soql-body">
+            <div class="suggest-wrap">
+              <textarea id="soqlInput" spellcheck="false" autocomplete="off">${esc(tab.soql)}</textarea>
+              <div id="soqlSuggest" class="suggest-panel hidden"></div>
+            </div>
+            <div class="suggest-meta" id="suggestMeta">Loading object catalog…</div>
+          </div>
+          <div class="export-actions-row">
+            <div class="row">
+              <button class="btn" id="runSoql">Run Query</button>
+              <button class="btn secondary" id="copySoql">Copy SOQL</button>
+              <button class="btn secondary" id="copyCsv" ${result ? "" : "disabled"}>Copy CSV</button>
+              <button class="btn secondary" id="exportCsv" ${result ? "" : "disabled"}>Download CSV</button>
+              <label class="query-tag-wrap" title="Tag saved with this query in history">
+                <span>Tag</span>
+                <input id="queryTagInput" class="query-tag-input" type="text" maxlength="40" placeholder="e.g. Active Accounts" value="${esc(state.queryTagDraft)}" />
+              </label>
+              <span class="status" id="queryStatus">${result ? `${result.elapsedMs} ms` : "Ready"}</span>
+              <div class="record-count-side" id="recordCountSide">
+                <span class="rc-label">Fetched</span>
+                <span class="rc-value">${result ? result.records.length : "—"}</span>
+                <span class="rc-sub">${
+                  result
+                    ? `of ${result.totalSize}${state.resultFilter ? ` · filtered ${filtered.length}` : ""}`
+                    : "run query"
+                }</span>
+              </div>
+            </div>
+          </div>
+        </div>`
+        }
+        ${
+          result
+            ? `<div class="panel stack results-panel">
+                <div class="row spread">
+                  <label>Export Result</label>
+                  <div class="row" style="flex:1;justify-content:flex-end">
+                    <input id="resultFilter" class="filter-input" type="search" placeholder="Filter results (any column / keyword)…" value="${filterVal}" />
+                    <span class="status" id="filterStatus">${filtered.length} / ${result.records.length} shown</span>
+                    ${
+                      state.soqlCollapsed
+                        ? `<div class="record-count-side" id="recordCountSide"><span class="rc-label">Fetched</span><span class="rc-value">${result.records.length}</span><span class="rc-sub">of ${result.totalSize}</span></div>`
+                        : ""
+                    }
+                  </div>
+                </div>
+                <div class="grid-wrap ${state.soqlCollapsed ? "grid-wrap-tall" : ""}"><table class="data" id="resultTable"><thead><tr>${result.columns
+                .map((c) => `<th>${esc(c)}</th>`)
+                .join("")}</tr></thead><tbody>${filtered
+                .map(
+                  (r) =>
+                    `<tr>${result.columns
+                      .map((c) => renderResultCell(c, r[c], r))
+                      .join("")}</tr>`
+                )
+                .join("")}</tbody></table></div>
+              <div id="idContextMenu" class="id-context-menu hidden" role="menu"></div>
+              </div>`
+            : state.soqlCollapsed
+              ? `<div class="banner info">SOQL workspace hidden — expand to edit or run a query. Or load one from history below.</div>`
+              : `<div class="banner info">Tip: after <code>SELECT</code> you get field suggestions; after <code>FROM</code> you get object suggestions. Place the cursor between <code>SELECT</code> and <code>FROM</code> and press <code>Ctrl+Shift</code> to insert all fields. Use <strong>History</strong> to reload tagged queries.</div>`
+        }
+      </div>
+    `;
+  }
+
+  function renderQueryHistoryPicklist() {
+    const items = state.queryHistory || [];
+    const count = items.length;
+    return `
+      <div class="history-pick ${state.historyOpen ? "open" : ""}" id="historyPick">
+        <button type="button" class="btn secondary history-pick-btn" id="toggleHistory" title="Saved queries (last ${QUERY_HISTORY_MAX})">
+          History ${count}/${QUERY_HISTORY_MAX} ▾
+        </button>
+        <div class="history-dropdown ${state.historyOpen ? "" : "hidden"}" id="historyDropdown" role="listbox">
+          ${
+            count
+              ? items
+                  .map(
+                    (h) => `
+              <div class="history-option" role="option" data-history-id="${esc(h.id)}">
+                <button type="button" class="history-option-main" data-history-load="${esc(h.id)}" title="${esc(h.soql)}">
+                  <span class="history-option-tag">${esc(h.tag)}</span>
+                  <span class="history-option-soql">${esc(snippetSoql(h.soql, 56))}</span>
+                </button>
+                <input class="history-tag-edit" data-history-tag="${esc(h.id)}" value="${esc(h.tag)}" maxlength="40" title="Edit tag" />
+                <button type="button" class="history-del" data-history-del="${esc(h.id)}" title="Remove">×</button>
+              </div>`
+                  )
+                  .join("")
+              : `<div class="history-empty">No saved queries yet. Run a query to store it here.</div>`
+          }
+        </div>
+      </div>
+    `;
+  }
+
+  function filterRecords(records, keyword) {
+    const q = (keyword || "").trim().toLowerCase();
+    if (!q) return records;
+    return records.filter((r) =>
+      Object.values(r).some((v) => {
+        if (v === null || v === undefined) return false;
+        return String(v).toLowerCase().includes(q);
+      })
+    );
+  }
+
+  function formatCell(v) {
+    if (v === null || v === undefined) return "null";
+    if (typeof v === "object") return JSON.stringify(v);
+    return String(v);
+  }
+
+  function isSalesforceId(value) {
+    return typeof value === "string" && /^[a-zA-Z0-9]{15}([a-zA-Z0-9]{3})?$/.test(value);
+  }
+
+  function resolveObjectFromId(recordId) {
+    const prefix = String(recordId || "").slice(0, 3);
+    if (!prefix) return null;
+    const hit = (state.objects || []).find((o) => o.keyPrefix === prefix);
+    return hit?.name || null;
+  }
+
+  function orgDisplayName() {
+    if (!state.org) return "org";
+    return state.org.alias || state.org.username || "org";
+  }
+
+  function recordLightningUrl(recordId) {
+    const base = state.org?.instanceUrl;
+    const objectName = resolveObjectFromId(recordId);
+    if (!base || !objectName) return null;
+    return `${base.replace(/\/$/, "")}/lightning/r/${objectName}/${recordId}/view`;
+  }
+
+  function recordsToCsvClient(columns, records) {
+    const escCsv = (v) => {
+      if (v === null || v === undefined) return "";
+      const s = typeof v === "object" ? JSON.stringify(v) : String(v);
+      if (/[",\n\r]/.test(s)) return `"${s.replace(/"/g, '""')}"`;
+      return s;
+    };
+    return [columns.join(","), ...records.map((r) => columns.map((c) => escCsv(r[c])).join(","))].join("\n");
+  }
+
+  function getExportFilteredRecords() {
+    const tab = currentExportTab();
+    if (!tab?.result) return null;
+    const filtered = filterRecords(tab.result.records, state.resultFilter);
+    return {
+      columns: tab.result.columns,
+      records: filtered.length ? filtered : tab.result.records,
+      all: tab.result.records,
+    };
+  }
+
+  function renderResultCell(column, value, record) {
+    const raw = formatCell(value);
+    const shown = state.resultFilter ? highlightMatch(raw, state.resultFilter) : esc(raw);
+    const idValue = value == null ? "" : String(value);
+    const linkable =
+      (column === "Id" || /Id$/i.test(column)) && isSalesforceId(idValue);
+    if (!linkable) {
+      return `<td title="${esc(value)}">${shown}</td>`;
+    }
+    return `<td title="${esc(value)}"><a href="#" class="record-id-link" data-record-id="${esc(idValue)}">${shown}</a></td>`;
+  }
+
+  function showIdMenu(anchor, recordId) {
+    const menu = document.getElementById("idContextMenu");
+    if (!menu) return;
+    document.querySelectorAll(".record-id-link.is-active").forEach((el) => el.classList.remove("is-active"));
+    anchor.classList.add("is-active");
+    const orgName = orgDisplayName();
+    menu.innerHTML = `
+      <div class="id-menu-header" title="${esc(recordId)}">${esc(recordId)}</div>
+      <button type="button" role="menuitem" data-id-action="copy" data-record-id="${esc(recordId)}">Copy Id</button>
+      <button type="button" role="menuitem" data-id-action="view" data-record-id="${esc(recordId)}">View in Salesforce (${esc(orgName)})</button>
+      <button type="button" role="menuitem" data-id-action="download" data-record-id="${esc(recordId)}">Download record</button>
+    `;
+    menu.classList.remove("hidden");
+    const rect = anchor.getBoundingClientRect();
+    const menuRect = menu.getBoundingClientRect();
+    // Place to the right of the Id so the selected value stays visible
+    let left = rect.right + 10;
+    let top = rect.top;
+    if (left + menuRect.width > window.innerWidth - 8) {
+      left = Math.max(8, rect.left - menuRect.width - 10);
+    }
+    if (top + menuRect.height > window.innerHeight - 8) {
+      top = Math.max(8, window.innerHeight - menuRect.height - 8);
+    }
+    if (top < 8) top = 8;
+    menu.style.left = `${left}px`;
+    menu.style.top = `${top}px`;
+  }
+
+  function hideIdMenu() {
+    const menu = document.getElementById("idContextMenu");
+    if (menu) {
+      menu.classList.add("hidden");
+      menu.innerHTML = "";
+    }
+    document.querySelectorAll(".record-id-link.is-active").forEach((el) => el.classList.remove("is-active"));
+  }
+
+  async function handleIdMenuAction(action, recordId) {
+    hideIdMenu();
+    if (!recordId) return;
+    try {
+      if (action === "copy") {
+        await request("copyText", { text: recordId });
+        pushLog(`Copied Id ${recordId}`, "ok");
+        return;
+      }
+      if (action === "view") {
+        await ensureObjectsLoaded();
+        const url = recordLightningUrl(recordId);
+        if (!url) {
+          showError(`Could not build Salesforce URL for ${recordId}. Refresh orgs / load objects and try again.`);
+          return;
+        }
+        await request("openExternal", { url });
+        pushLog(`Open in ${orgDisplayName()}: ${recordId}`, "ok");
+        return;
+      }
+      if (action === "download") {
+        const pack = getExportFilteredRecords();
+        if (!pack) return;
+        const record =
+          pack.all.find((r) => String(r.Id) === recordId) ||
+          pack.records.find((r) => Object.values(r).some((v) => String(v) === recordId));
+        if (!record) {
+          showError(`Record ${recordId} not found in current results.`);
+          return;
+        }
+        await request("exportCsv", {
+          columns: pack.columns,
+          records: [record],
+          filename: `record-${recordId}.csv`,
+        });
+        pushLog(`Downloaded record ${recordId}`, "ok");
+      }
+    } catch (e) {
+      showError(e.message);
+    }
+  }
+
+  function bindIdMenu() {
+    const table = document.getElementById("resultTable");
+    table?.addEventListener("click", (e) => {
+      const link = e.target.closest(".record-id-link");
+      if (!link) return;
+      e.preventDefault();
+      e.stopPropagation();
+      showIdMenu(link, link.getAttribute("data-record-id"));
+    });
+    const menu = document.getElementById("idContextMenu");
+    menu?.addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-id-action]");
+      if (!btn) return;
+      e.preventDefault();
+      e.stopPropagation();
+      handleIdMenuAction(btn.getAttribute("data-id-action"), btn.getAttribute("data-record-id"));
+    });
+  }
+
+  function renderImport() {
+    return `
+      <div class="panel stack">
+        <div class="row">
+          <div>
+            <label>Action</label><br/>
+            <select id="importAction">
+              <option value="insert">Insert</option>
+              <option value="update">Update</option>
+              <option value="upsert">Upsert</option>
+              <option value="delete">Delete</option>
+            </select>
+          </div>
+          <div>
+            <label>sObject</label><br/>
+            <input id="importObject" placeholder="Account" style="width:180px" />
+          </div>
+          <div>
+            <label>External Id (upsert)</label><br/>
+            <input id="importExtId" placeholder="ExternalId__c" style="width:180px" />
+          </div>
+        </div>
+        <label>CSV (header row required)</label>
+        <textarea id="importCsv" placeholder="Name,Phone&#10;Acme,555-0100"></textarea>
+        <div class="row">
+          <button class="btn secondary" id="previewImport">Preview</button>
+          <button class="btn" id="runImport">Run Import</button>
+          <span class="status" id="importStatus"></span>
+        </div>
+        <div id="importPreview"></div>
+      </div>
+    `;
+  }
+
+  function renderShowAll() {
+    const data = state.showAll;
+    return `
+      <div class="stack">
+        <div class="panel row">
+          <input id="recordId" placeholder="Record Id (15 or 18 chars)" style="flex:1;min-width:220px" value="${esc(data?.record?.Id || "")}" />
+          <button class="btn" id="loadShowAll">Show All Data</button>
+        </div>
+        ${
+          data
+            ? `<div class="banner ok">${esc(data.objectName)} · ${esc(data.record.Id)}</div>
+               <div class="field-grid">
+                 <div class="fh">Field</div><div class="fh">Label</div><div class="fh">Type</div><div class="fh">Value</div>
+                 ${data.fields
+                   .map((f) => {
+                     const v = data.record[f.name];
+                     const isNull = v === null || v === undefined || v === "";
+                     return `<div class="fc">${esc(f.name)}</div>
+                       <div class="fc">${esc(f.label)}</div>
+                       <div class="fc">${esc(f.type)}</div>
+                       <div class="fc ${isNull ? "null" : ""}">${esc(isNull ? "null" : formatCell(v))}</div>`;
+                   })
+                   .join("")}
+               </div>`
+            : `<div class="banner info">Paste any Salesforce record Id to inspect all field values.</div>`
+        }
+      </div>
+    `;
+  }
+
+  function renderObjects() {
+    const objects = state.objects || [];
+    const d = state.describe;
+    return `
+      <div class="split-2">
+        <div class="stack">
+          <input id="objFilter" placeholder="Filter objects…" />
+          <div class="list" id="objList">
+            ${objects
+              .map(
+                (o) =>
+                  `<div class="list-item ${state.selectedObject === o.name ? "active" : ""}" data-obj="${esc(o.name)}">
+                    <div>${esc(o.name)}</div>
+                    <div class="label">${esc(o.label)}${o.custom ? " · custom" : ""}</div>
+                  </div>`
+              )
+              .join("")}
+          </div>
+        </div>
+        <div>
+          ${
+            d
+              ? `<div class="panel stack">
+                  <div class="row spread">
+                    <div>
+                      <strong>${esc(d.name)}</strong>
+                      <div class="status">${esc(d.label)} · prefix ${esc(d.keyPrefix || "—")} · ${d.fields.length} fields</div>
+                    </div>
+                    <button class="btn secondary" id="queryObject">Query in Export</button>
+                  </div>
+                  <div class="grid-wrap" style="max-height:calc(100vh - 260px)">
+                    <table class="data">
+                      <thead><tr><th>API Name</th><th>Label</th><th>Type</th><th>Nillable</th><th>Custom</th></tr></thead>
+                      <tbody>
+                        ${d.fields
+                          .map(
+                            (f) =>
+                              `<tr><td>${esc(f.name)}</td><td>${esc(f.label)}</td><td>${esc(f.type)}</td><td>${f.nillable}</td><td>${f.custom}</td></tr>`
+                          )
+                          .join("")}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>`
+              : `<div class="banner info">Select an object to describe fields.</div>`
+          }
+        </div>
+      </div>
+    `;
+  }
+
+  function renderUsers() {
+    const users = state.users || [];
+    return `
+      <div class="stack">
+        <div class="panel row">
+          <input id="userSearch" placeholder="Search name, username, email…" style="flex:1" />
+          <button class="btn" id="searchUsers">Search</button>
+        </div>
+        <div class="grid-wrap">
+          <table class="data">
+            <thead><tr><th>Name</th><th>Username</th><th>Email</th><th>Active</th><th>Profile</th><th>Role</th><th>Id</th></tr></thead>
+            <tbody>
+              ${users
+                .map(
+                  (u) =>
+                    `<tr>
+                      <td>${esc(u.Name)}</td>
+                      <td>${esc(u.Username)}</td>
+                      <td>${esc(u.Email)}</td>
+                      <td>${u.IsActive}</td>
+                      <td>${esc(u["Profile.Name"] || u.Profile?.Name || "")}</td>
+                      <td>${esc(u["UserRole.Name"] || u.UserRole?.Name || "")}</td>
+                      <td>${esc(u.Id)}</td>
+                    </tr>`
+                )
+                .join("")}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    `;
+  }
+
+  function renderRest() {
+    const r = state.restResult;
+    return `
+      <div class="panel stack">
+        <div class="row">
+          <select id="restMethod">
+            ${["GET", "POST", "PATCH", "PUT", "DELETE"]
+              .map((m) => `<option>${m}</option>`)
+              .join("")}
+          </select>
+          <input id="restPath" style="flex:1" value="/sobjects" placeholder="/query?q=SELECT+Id+FROM+Account+LIMIT+1" />
+          <button class="btn" id="runRest">Send</button>
+        </div>
+        <label>Body (JSON)</label>
+        <textarea id="restBody" style="min-height:90px" placeholder='{"Name":"Demo"}'></textarea>
+        <div class="chips">
+          <span class="chip" data-rest="/sobjects">/sobjects</span>
+          <span class="chip" data-rest="/limits">/limits</span>
+          <span class="chip" data-rest="/tooling/query?q=SELECT+Id,Name+FROM+ApexClass+LIMIT+5">Tooling ApexClass</span>
+          <span class="chip" data-rest="/query?q=SELECT+Id,Name+FROM+Organization">Organization</span>
+        </div>
+        ${
+          r
+            ? `<div class="status ${r.status < 400 ? "ok" : "err"}">${r.status} ${esc(r.statusText)} · ${r.elapsedMs} ms</div>
+               <pre style="background:var(--bg-input);border:1px solid var(--border);border-radius:8px;padding:12px;overflow:auto;max-height:50vh;font-family:var(--mono);font-size:11.5px;margin:0">${esc(JSON.stringify(r.body, null, 2))}</pre>`
+            : ""
+        }
+      </div>
+    `;
+  }
+
+  function renderOrg() {
+    const info = state.orgInfo;
+    if (!info) {
+      return `<div class="banner info">Loading org info…</div>`;
+    }
+    const limits = info.limits || {};
+    const cards = Object.entries(limits)
+      .slice(0, 40)
+      .map(([name, val]) => {
+        const Max = val?.Max ?? 0;
+        const Remaining = val?.Remaining ?? 0;
+        const used = Max ? Math.round(((Max - Remaining) / Max) * 100) : 0;
+        return `<div class="limit-card">
+          <div class="name">${esc(name)}</div>
+          <div class="bar"><span style="width:${used}%"></span></div>
+          <div class="limit-meta">${Remaining} / ${Max} remaining · ${used}% used</div>
+        </div>`;
+      })
+      .join("");
+    return `
+      <div class="stack">
+        <div class="panel">
+          <div class="row" style="gap:24px">
+            <div><label>Username</label><div>${esc(info.username)}</div></div>
+            <div><label>Org Id</label><div class="status">${esc(info.orgId)}</div></div>
+            <div><label>Alias</label><div>${esc(info.alias || "—")}</div></div>
+            <div><label>API</label><div>${esc(info.apiVersion)}</div></div>
+            <div><label>Type</label><div>${info.isSandbox ? "Sandbox" : "Production"}</div></div>
+          </div>
+          <div style="margin-top:10px"><label>Instance</label><div class="status">${esc(info.instanceUrl)}</div></div>
+        </div>
+        <h3 style="margin:8px 0">Limits</h3>
+        <div class="limits-grid">${cards || "<div class='banner info'>No limits returned</div>"}</div>
+      </div>
+    `;
+  }
+
+  function renderShortcuts() {
+    const base = state.org?.instanceUrl || "";
+    const links = [
+      ["Setup Home", "/lightning/setup/SetupOneHome/home"],
+      ["Object Manager", "/lightning/setup/ObjectManager/home"],
+      ["Users", "/lightning/setup/ManageUsers/home"],
+      ["Profiles", "/lightning/setup/EnhancedProfiles/home"],
+      ["Permission Sets", "/lightning/setup/PermSets/home"],
+      ["Flows", "/lightning/setup/Flows/home"],
+      ["Apex Classes", "/lightning/setup/ApexClasses/home"],
+      ["Apex Triggers", "/lightning/setup/ApexTriggers/home"],
+      ["Custom Metadata", "/lightning/setup/CustomMetadata/home"],
+      ["Named Credentials", "/lightning/setup/NamedCredential/home"],
+      ["Debug Logs", "/lightning/setup/ApexDebugLogs/home"],
+      ["Installed Packages", "/lightning/setup/ImportedPackage/home"],
+    ];
+    return `
+      <div class="panel shortcuts">
+        ${
+          base
+            ? links
+                .map(
+                  ([label, path]) =>
+                    `<a href="#" data-url="${esc(base + path)}">${esc(label)}</a>`
+                )
+                .join("")
+            : `<div class="banner error">Connect an org to enable shortcuts.</div>`
+        }
+      </div>
+    `;
+  }
+
+  function bindTab() {
+    if (state.tab === "home") {
+      app.querySelectorAll(".card[data-nav]").forEach((el) => {
+        el.addEventListener("click", () => {
+          const tab = el.getAttribute("data-nav");
+          if (tab === "heatmap") {
+            openHeatMapFromUi();
+            return;
+          }
+          state.tab = tab;
+          render();
+          onTabEnter();
+        });
+      });
+    }
+    if (state.tab === "export") bindExport();
+    if (state.tab === "import") bindImport();
+    if (state.tab === "showAll") bindShowAll();
+    if (state.tab === "objects") bindObjects();
+    if (state.tab === "users") bindUsers();
+    if (state.tab === "rest") bindRest();
+    if (state.tab === "shortcuts") {
+      app.querySelectorAll("[data-url]").forEach((a) => {
+        a.addEventListener("click", (e) => {
+          e.preventDefault();
+          request("openExternal", { url: a.getAttribute("data-url") });
+        });
+      });
+    }
+  }
+
+  function currentExportTab() {
+    return state.exportTabs.find((t) => t.id === state.activeExport);
+  }
+
+  function bindExport() {
+    app.querySelectorAll(".tab-label[data-ex-tab]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const tab = currentExportTab();
+        if (tab) tab.soql = document.getElementById("soqlInput")?.value || tab.soql;
+        state.activeExport = Number(btn.getAttribute("data-ex-tab"));
+        render();
+      });
+    });
+    app.querySelectorAll("[data-close-tab]").forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        if (state.exportTabs.length <= 1) return;
+        const id = Number(btn.getAttribute("data-close-tab"));
+        const current = currentExportTab();
+        if (current) current.soql = document.getElementById("soqlInput")?.value || current.soql;
+        state.exportTabs = state.exportTabs.filter((t) => t.id !== id);
+        if (state.activeExport === id) {
+          state.activeExport = state.exportTabs[0].id;
+        }
+        pushLog(`Closed Query tab ${id}`);
+        render();
+      });
+    });
+    document.getElementById("addExportTab")?.addEventListener("click", () => {
+      const id = Math.max(...state.exportTabs.map((t) => t.id)) + 1;
+      state.exportTabs.push({
+        id,
+        name: `Query ${id}`,
+        soql: "SELECT Id FROM Account LIMIT 10",
+        result: null,
+      });
+      state.activeExport = id;
+      pushLog(`Opened Query ${id}`);
+      render();
+    });
+    document.getElementById("copySoql")?.addEventListener("click", async () => {
+      const soql = document.getElementById("soqlInput")?.value || "";
+      try {
+        await request("copyText", { text: soql });
+        pushLog("Copied SOQL", "ok");
+      } catch (e) {
+        showError(e.message);
+      }
+    });
+    document.getElementById("copyCsv")?.addEventListener("click", async () => {
+      const pack = getExportFilteredRecords();
+      if (!pack) return;
+      try {
+        const csv = recordsToCsvClient(pack.columns, pack.records);
+        await request("copyText", { text: csv });
+        pushLog(`Copied CSV · ${pack.records.length} rows`, "ok");
+      } catch (e) {
+        showError(e.message);
+      }
+    });
+    document.getElementById("queryTagInput")?.addEventListener("input", (e) => {
+      state.queryTagDraft = e.target.value;
+    });
+    document.getElementById("toggleHistory")?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      state.historyOpen = !state.historyOpen;
+      render();
+    });
+    app.querySelectorAll("[data-history-load]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const id = btn.getAttribute("data-history-load");
+        const item = state.queryHistory.find((h) => h.id === id);
+        if (!item) return;
+        const tab = currentExportTab();
+        if (tab) {
+          tab.soql = item.soql;
+          tab.result = null;
+        }
+        state.queryTagDraft = item.tag || "";
+        state.soqlCollapsed = false;
+        state.historyOpen = false;
+        state.error = null;
+        pushLog(`Loaded query · ${item.tag}`, "ok");
+        render();
+      });
+    });
+    app.querySelectorAll("[data-history-del]").forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const id = btn.getAttribute("data-history-del");
+        removeHistoryItem(id);
+        pushLog("Removed query from history");
+        render();
+      });
+    });
+    app.querySelectorAll("[data-history-tag]").forEach((input) => {
+      input.addEventListener("click", (e) => e.stopPropagation());
+      const commit = () => {
+        const id = input.getAttribute("data-history-tag");
+        updateHistoryTag(id, input.value);
+        const label = input.closest(".history-option")?.querySelector(".history-option-tag");
+        if (label) label.textContent = input.value.trim() || "Untitled";
+      };
+      input.addEventListener("change", commit);
+      input.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          commit();
+          input.blur();
+        }
+      });
+    });
+    document.getElementById("runSoql")?.addEventListener("click", async () => {
+      const tab = currentExportTab();
+      const soql = document.getElementById("soqlInput")?.value || "";
+      const tag = document.getElementById("queryTagInput")?.value || state.queryTagDraft || "";
+      if (tab) tab.soql = soql;
+      state.queryTagDraft = tag;
+      const status = document.getElementById("queryStatus");
+      if (status) status.textContent = "Running…";
+      pushLog(`SOQL start on ${state.org?.alias || "default"}`);
+      try {
+        const result = await request("runSoql", { soql });
+        if (tab) tab.result = result;
+        state.error = null;
+        state.resultFilter = "";
+        saveQueryToHistory(soql, tag);
+        pushLog(
+          `SOQL done · ${result.records.length} rows · ${result.elapsedMs} ms · saved as “${tag.trim() || guessQueryTag(soql)}”`,
+          "ok"
+        );
+        render();
+      } catch (e) {
+        if (status) {
+          status.textContent = e.message;
+          status.className = "status err";
+        }
+        showError(e.message);
+      }
+    });
+    document.getElementById("exportCsv")?.addEventListener("click", async () => {
+      const pack = getExportFilteredRecords();
+      if (!pack) return;
+      try {
+        await request("exportCsv", {
+          columns: pack.columns,
+          records: pack.records,
+          filename: "soql-export.csv",
+        });
+        pushLog(`Downloaded CSV · ${pack.records.length} rows`, "ok");
+      } catch (e) {
+        showError(e.message);
+      }
+    });
+
+    document.getElementById("toggleSoql")?.addEventListener("click", () => {
+      const tab = currentExportTab();
+      const input = document.getElementById("soqlInput");
+      if (tab && input) tab.soql = input.value;
+      state.soqlCollapsed = !state.soqlCollapsed;
+      pushLog(state.soqlCollapsed ? "SOQL workspace collapsed" : "SOQL workspace expanded");
+      render();
+    });
+
+    const filterInput = document.getElementById("resultFilter");
+    if (filterInput) {
+      filterInput.addEventListener("input", () => {
+        state.resultFilter = filterInput.value;
+        refreshResultTable();
+      });
+    }
+
+    bindIdMenu();
+
+    bindSoqlAutocomplete();
+    ensureObjectsLoaded().then(() => updateSoqlSuggestions());
+  }
+
+  function refreshResultTable() {
+    const tab = currentExportTab();
+    const result = tab?.result;
+    const table = document.getElementById("resultTable");
+    const status = document.getElementById("filterStatus");
+    const side = document.getElementById("recordCountSide");
+    if (!result || !table) return;
+    const filtered = filterRecords(result.records, state.resultFilter);
+    if (status) status.textContent = `${filtered.length} / ${result.records.length} shown`;
+    if (side) {
+      side.innerHTML = `
+        <span class="rc-label">Fetched</span>
+        <span class="rc-value">${result.records.length}</span>
+        <span class="rc-sub">of ${result.totalSize}${state.resultFilter ? ` · filtered ${filtered.length}` : ""}</span>
+      `;
+    }
+    const tbody = table.querySelector("tbody");
+    if (!tbody) return;
+    tbody.innerHTML = filtered
+      .map(
+        (r) =>
+          `<tr>${result.columns
+            .map((c) => renderResultCell(c, r[c], r))
+            .join("")}</tr>`
+      )
+      .join("");
+  }
+
+  function highlightMatch(text, keyword) {
+    const s = String(text ?? "");
+    const q = (keyword || "").trim();
+    if (!q) return esc(s);
+    const lower = s.toLowerCase();
+    const qi = q.toLowerCase();
+    let out = "";
+    let i = 0;
+    while (i < s.length) {
+      const idx = lower.indexOf(qi, i);
+      if (idx === -1) {
+        out += esc(s.slice(i));
+        break;
+      }
+      out += esc(s.slice(i, idx));
+      out += `<mark class="hl">${esc(s.slice(idx, idx + q.length))}</mark>`;
+      i = idx + q.length;
+    }
+    return out;
+  }
+
+  async function ensureObjectsLoaded() {
+    const meta = document.getElementById("suggestMeta");
+    if (state.objects?.length) {
+      if (meta) meta.textContent = `${state.objects.length} objects ready · Ctrl+Shift between SELECT and FROM inserts all fields`;
+      return state.objects;
+    }
+    if (meta) meta.textContent = "Loading objects from org…";
+    try {
+      state.objects = await request("listObjects");
+      if (meta) meta.textContent = `${state.objects.length} objects ready · type after FROM for objects, after SELECT for fields · Ctrl+Shift = all fields`;
+    } catch (e) {
+      if (meta) meta.textContent = `Could not load objects: ${e.message}`;
+    }
+    return state.objects || [];
+  }
+
+  async function ensureFields(objectName) {
+    if (!objectName) return [];
+    if (state.fieldCache[objectName]) return state.fieldCache[objectName];
+    const desc = await request("describeObject", { name: objectName });
+    state.fieldCache[objectName] = desc.fields || [];
+    return state.fieldCache[objectName];
+  }
+
+  function getSoqlContext(soql, cursor) {
+    const before = soql.slice(0, cursor);
+    const fromMatch = before.match(/\bfrom\s+([a-zA-Z0-9_]*)$/i);
+    if (fromMatch) {
+      return { kind: "object", prefix: fromMatch[1] || "", objectName: null };
+    }
+    const obj = (soql.match(/\bfrom\s+([a-zA-Z0-9_]+)/i) || [])[1] || null;
+    const selectMatch = before.match(/\bselect\b([\s\S]*)$/i);
+    if (selectMatch && !/\bfrom\b/i.test(selectMatch[1])) {
+      const chunk = selectMatch[1];
+      const fieldPrefix = (chunk.match(/(?:^|,|\()\s*([a-zA-Z0-9_.]*)$/) || [])[1] || "";
+      return { kind: "field", prefix: fieldPrefix, objectName: obj };
+    }
+    const whereMatch = before.match(/\b(?:where|and|or)\s+([a-zA-Z0-9_.]*)$/i);
+    if (whereMatch && obj) {
+      return { kind: "field", prefix: whereMatch[1] || "", objectName: obj };
+    }
+    const orderMatch = before.match(/\border\s+by\s+([a-zA-Z0-9_.]*)$/i);
+    if (orderMatch && obj) {
+      return { kind: "field", prefix: orderMatch[1] || "", objectName: obj };
+    }
+    return { kind: null, prefix: "", objectName: obj };
+  }
+
+  function renderSuggestPanel(items, kind) {
+    const panel = document.getElementById("soqlSuggest");
+    if (!panel) return;
+    state.suggestItems = items;
+    state.suggestKind = kind;
+    state.suggestIndex = 0;
+    if (!items.length) {
+      panel.classList.add("hidden");
+      panel.innerHTML = "";
+      return;
+    }
+    panel.classList.remove("hidden");
+    const title = kind === "object" ? "Objects suggestions:" : "Fields suggestions:";
+    panel.innerHTML =
+      `<div class="suggest-title">${title}</div><div class="suggest-list">` +
+      items
+        .map(
+          (it, i) =>
+            `<button type="button" class="suggest-item ${i === 0 ? "active" : ""}" data-suggest-idx="${i}" title="${esc(it.label || "")}">
+              <span class="suggest-name">${esc(it.name)}</span>
+            </button>`
+        )
+        .join("") +
+      `</div>`;
+    panel.querySelectorAll("[data-suggest-idx]").forEach((btn) => {
+      btn.addEventListener("mousedown", (e) => {
+        e.preventDefault();
+        applySuggestion(Number(btn.getAttribute("data-suggest-idx")));
+      });
+    });
+  }
+
+  function applySuggestion(idx) {
+    const input = document.getElementById("soqlInput");
+    const item = state.suggestItems[idx];
+    if (!input || !item) return;
+    const soql = input.value;
+    const cursor = input.selectionStart || 0;
+    const ctx = getSoqlContext(soql, cursor);
+    if (!ctx.kind) return;
+    const start = cursor - (ctx.prefix || "").length;
+    let insert = item.name;
+    // In SELECT list, auto-append ", " so the next field can be picked immediately
+    if (ctx.kind === "field" && isCursorBetweenSelectAndFrom(soql, cursor)) {
+      const rest = soql.slice(cursor);
+      if (!/^\s*,/.test(rest)) {
+        insert += ", ";
+      }
+    }
+    const next = soql.slice(0, start) + insert + soql.slice(cursor);
+    input.value = next;
+    const pos = start + insert.length;
+    input.focus();
+    input.setSelectionRange(pos, pos);
+    const tab = currentExportTab();
+    if (tab) tab.soql = next;
+    renderSuggestPanel([], null);
+    updateSoqlSuggestions();
+  }
+
+  async function updateSoqlSuggestions() {
+    const input = document.getElementById("soqlInput");
+    const meta = document.getElementById("suggestMeta");
+    if (!input) return;
+    const soql = input.value;
+    const cursor = input.selectionStart || soql.length;
+    const ctx = getSoqlContext(soql, cursor);
+    if (!ctx.kind) {
+      renderSuggestPanel([], null);
+      if (meta && state.objects?.length) {
+        meta.textContent = `${state.objects.length} objects ready · type after FROM for objects, after SELECT for fields · Ctrl+Shift = all fields`;
+      }
+      return;
+    }
+    const prefix = (ctx.prefix || "").toLowerCase();
+    if (ctx.kind === "object") {
+      await ensureObjectsLoaded();
+      const items = (state.objects || [])
+        .filter((o) => !prefix || o.name.toLowerCase().startsWith(prefix) || o.label.toLowerCase().includes(prefix))
+        .slice(0, 40)
+        .map((o) => ({ name: o.name, label: o.label + (o.custom ? " · custom" : "") }));
+      renderSuggestPanel(items, "object");
+      if (meta) meta.textContent = `Object suggestions · matching "${ctx.prefix || ""}" (${items.length})`;
+      return;
+    }
+    if (ctx.kind === "field") {
+      if (!ctx.objectName) {
+        renderSuggestPanel([], null);
+        if (meta) meta.textContent = "Add FROM ObjectName to get field suggestions";
+        return;
+      }
+      try {
+        if (meta) meta.textContent = `Loading fields for ${ctx.objectName}…`;
+        const fields = await ensureFields(ctx.objectName);
+        const items = fields
+          .filter(
+            (f) =>
+              !prefix ||
+              f.name.toLowerCase().startsWith(prefix) ||
+              (f.label || "").toLowerCase().includes(prefix)
+          )
+          .slice(0, 50)
+          .map((f) => ({ name: f.name, label: `${f.label} · ${f.type}` }));
+        renderSuggestPanel(items, "field");
+        if (meta) meta.textContent = `Field suggestions for ${ctx.objectName} · matching "${ctx.prefix || ""}" (${items.length})`;
+      } catch (e) {
+        renderSuggestPanel([], null);
+        if (meta) meta.textContent = e.message;
+      }
+    }
+  }
+
+  function isCursorBetweenSelectAndFrom(soql, cursor) {
+    const selectMatch = soql.match(/\bselect\b/i);
+    const fromMatch = soql.match(/\bfrom\b/i);
+    if (!selectMatch || fromMatch == null || selectMatch.index == null || fromMatch.index == null) {
+      return false;
+    }
+    const selectEnd = selectMatch.index + selectMatch[0].length;
+    return cursor >= selectEnd && cursor <= fromMatch.index;
+  }
+
+  function getFromObjectName(soql) {
+    return (soql.match(/\bfrom\s+([a-zA-Z0-9_]+)/i) || [])[1] || null;
+  }
+
+  async function expandSelectAllFields() {
+    const input = document.getElementById("soqlInput");
+    const meta = document.getElementById("suggestMeta");
+    if (!input || input.style.display === "none") return false;
+    const soql = input.value;
+    const cursor = input.selectionStart ?? 0;
+    if (!isCursorBetweenSelectAndFrom(soql, cursor)) {
+      if (meta) meta.textContent = "Place cursor between SELECT and FROM, then press Ctrl+Shift to insert all fields";
+      return false;
+    }
+    const objectName = getFromObjectName(soql);
+    if (!objectName) {
+      if (meta) meta.textContent = "Add FROM ObjectName first, then Ctrl+Shift to select all fields";
+      showError("Add a FROM object before expanding fields.");
+      return false;
+    }
+    try {
+      if (meta) meta.textContent = `Loading all fields for ${objectName}…`;
+      pushLog(`Expand SELECT * for ${objectName}`);
+      const fields = await ensureFields(objectName);
+      const selectable = fields
+        .filter((f) => f.type !== "address" && f.type !== "location" && f.type !== "complexvalue")
+        .map((f) => f.name);
+      if (!selectable.length) {
+        showError(`No selectable fields found for ${objectName}`);
+        return false;
+      }
+      const selectMatch = soql.match(/\bselect\b/i);
+      const fromMatch = soql.match(/\bfrom\b/i);
+      const selectEnd = selectMatch.index + selectMatch[0].length;
+      const fromStart = fromMatch.index;
+      const fieldList = selectable.join(", ");
+      const next = `${soql.slice(0, selectEnd)} ${fieldList} ${soql.slice(fromStart)}`;
+      input.value = next;
+      const tab = currentExportTab();
+      if (tab) tab.soql = next;
+      const newCursor = selectEnd + 1 + fieldList.length + 1;
+      input.focus();
+      input.setSelectionRange(newCursor, newCursor);
+      renderSuggestPanel([], null);
+      if (meta) {
+        meta.textContent = `Inserted ${selectable.length} fields for ${objectName} · Ctrl+Shift between SELECT and FROM`;
+      }
+      pushLog(`SELECT expanded · ${selectable.length} fields on ${objectName}`, "ok");
+      return true;
+    } catch (e) {
+      showError(e.message);
+      if (meta) meta.textContent = e.message;
+      return false;
+    }
+  }
+
+  function bindSoqlAutocomplete() {
+    const input = document.getElementById("soqlInput");
+    if (!input) return;
+    let timer = null;
+    const schedule = () => {
+      clearTimeout(timer);
+      timer = setTimeout(updateSoqlSuggestions, 120);
+    };
+    input.addEventListener("input", () => {
+      const tab = currentExportTab();
+      if (tab) tab.soql = input.value;
+      schedule();
+    });
+    input.addEventListener("click", schedule);
+    input.addEventListener("keyup", (e) => {
+      if (["ArrowDown", "ArrowUp", "Enter", "Tab", "Escape"].includes(e.key)) return;
+      schedule();
+    });
+    input.addEventListener("keydown", (e) => {
+      // Ctrl+Shift (no other letter): expand all fields when cursor is between SELECT and FROM
+      if (
+        e.ctrlKey &&
+        e.shiftKey &&
+        !e.altKey &&
+        !e.metaKey &&
+        (e.key === "Shift" || e.code === "ShiftLeft" || e.code === "ShiftRight")
+      ) {
+        e.preventDefault();
+        e.stopPropagation();
+        expandSelectAllFields();
+        return;
+      }
+      const panel = document.getElementById("soqlSuggest");
+      const open = panel && !panel.classList.contains("hidden") && state.suggestItems.length;
+      if (!open) return;
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        state.suggestIndex = Math.min(state.suggestIndex + 1, state.suggestItems.length - 1);
+        highlightSuggest();
+      } else if (e.key === "ArrowUp") {
+        e.preventDefault();
+        state.suggestIndex = Math.max(state.suggestIndex - 1, 0);
+        highlightSuggest();
+      } else if (e.key === "Enter" || e.key === "Tab") {
+        e.preventDefault();
+        applySuggestion(state.suggestIndex);
+      } else if (e.key === "Escape") {
+        renderSuggestPanel([], null);
+      }
+    });
+  }
+
+  function highlightSuggest() {
+    const panel = document.getElementById("soqlSuggest");
+    if (!panel) return;
+    panel.querySelectorAll(".suggest-item").forEach((el, i) => {
+      el.classList.toggle("active", i === state.suggestIndex);
+      if (i === state.suggestIndex) el.scrollIntoView({ block: "nearest", inline: "nearest" });
+    });
+  }
+
+  function bindImport() {
+    document.getElementById("previewImport")?.addEventListener("click", async () => {
+      const csv = document.getElementById("importCsv")?.value || "";
+      try {
+        const parsed = await request("parseCsv", { csv });
+        state.importPreview = parsed;
+        const el = document.getElementById("importPreview");
+        if (el) {
+          el.innerHTML = `<div class="banner ok">${parsed.records.length} rows · columns: ${esc(parsed.columns.join(", "))}</div>`;
+        }
+      } catch (e) {
+        showError(e.message);
+      }
+    });
+    document.getElementById("runImport")?.addEventListener("click", async () => {
+      const status = document.getElementById("importStatus");
+      const action = document.getElementById("importAction")?.value || "insert";
+      const sobject = document.getElementById("importObject")?.value || "";
+      if (state.org && state.org.isSandbox === false) {
+        const label = state.org.alias || state.org.username || "production";
+        const ok = window.confirm(
+          `This targets PRODUCTION org "${label}".\n\nAction: ${action} on ${sobject || "records"}.\n\nProduction writes are blocked by default. Continue only if you enabled "Allow writes on production" and are ready to confirm the org alias.`
+        );
+        if (!ok) {
+          if (status) {
+            status.textContent = "Cancelled";
+            status.className = "status";
+          }
+          return;
+        }
+      }
+      if (status) status.textContent = "Importing…";
+      try {
+        const result = await request("importData", {
+          action,
+          sobject,
+          externalIdField: document.getElementById("importExtId")?.value,
+          csv: document.getElementById("importCsv")?.value,
+        });
+        if (status) {
+          status.textContent = `Success ${result.success} · Failed ${result.failure}`;
+          status.className = result.failure ? "status err" : "status ok";
+        }
+      } catch (e) {
+        if (status) {
+          status.textContent = e.message;
+          status.className = "status err";
+        }
+      }
+    });
+  }
+
+  function bindShowAll() {
+    document.getElementById("loadShowAll")?.addEventListener("click", async () => {
+      const recordId = document.getElementById("recordId")?.value?.trim();
+      try {
+        state.showAll = await request("showAllData", { recordId });
+        state.error = null;
+        render();
+      } catch (e) {
+        showError(e.message);
+      }
+    });
+  }
+
+  function bindObjects() {
+    const filter = document.getElementById("objFilter");
+    filter?.addEventListener("input", () => {
+      const q = filter.value.toLowerCase();
+      app.querySelectorAll("#objList .list-item").forEach((el) => {
+        const name = el.getAttribute("data-obj") || "";
+        el.style.display = name.toLowerCase().includes(q) ? "" : "none";
+      });
+    });
+    app.querySelectorAll("[data-obj]").forEach((el) => {
+      el.addEventListener("click", async () => {
+        const name = el.getAttribute("data-obj");
+        state.selectedObject = name;
+        try {
+          state.describe = await request("describeObject", { name });
+          state.error = null;
+          render();
+        } catch (e) {
+          showError(e.message);
+        }
+      });
+    });
+    document.getElementById("queryObject")?.addEventListener("click", () => {
+      if (!state.describe) return;
+      const fields = state.describe.fields.slice(0, 15).map((f) => f.name);
+      const soql = `SELECT ${fields.join(", ")} FROM ${state.describe.name} LIMIT 20`;
+      const id = Math.max(...state.exportTabs.map((t) => t.id)) + 1;
+      state.exportTabs.push({ id, name: state.describe.name, soql, result: null });
+      state.activeExport = id;
+      state.tab = "export";
+      render();
+    });
+  }
+
+  function bindUsers() {
+    const run = async () => {
+      const term = document.getElementById("userSearch")?.value || "";
+      try {
+        state.users = await request("searchUsers", { term });
+        state.error = null;
+        render();
+      } catch (e) {
+        showError(e.message);
+      }
+    };
+    document.getElementById("searchUsers")?.addEventListener("click", run);
+    document.getElementById("userSearch")?.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") run();
+    });
+  }
+
+  function bindRest() {
+    app.querySelectorAll("[data-rest]").forEach((chip) => {
+      chip.addEventListener("click", () => {
+        const input = document.getElementById("restPath");
+        if (input) input.value = chip.getAttribute("data-rest");
+      });
+    });
+    document.getElementById("runRest")?.addEventListener("click", async () => {
+      try {
+        state.restResult = await request("restRequest", {
+          method: document.getElementById("restMethod")?.value,
+          path: document.getElementById("restPath")?.value,
+          body: document.getElementById("restBody")?.value,
+        });
+        state.error = null;
+        render();
+      } catch (e) {
+        showError(e.message);
+      }
+    });
+  }
+
+  async function onTabEnter() {
+    if (state.tab === "export") {
+      await ensureObjectsLoaded();
+    }
+    if (state.tab === "objects" && !state.objects) {
+      try {
+        state.objects = await request("listObjects");
+        render();
+      } catch (e) {
+        showError(e.message);
+      }
+    }
+    if (state.tab === "org") {
+      try {
+        state.orgInfo = await request("getOrgInfo");
+        render();
+      } catch (e) {
+        showError(e.message);
+      }
+    }
+    if (state.tab === "users" && !state.users) {
+      try {
+        state.users = await request("searchUsers", { term: "" });
+        render();
+      } catch (e) {
+        showError(e.message);
+      }
+    }
+  }
+
+  async function boot() {
+    applyZoom();
+    applyNavWidth();
+    render();
+    try {
+      pushLog("Connecting via Salesforce CLI…");
+      const data = await request("ready");
+      if (data.theme) setTheme(data.theme);
+      state.org = data.org;
+      state.orgs = data.orgs || [];
+      state.error = data.org ? null : "No org connected. Authenticate with Salesforce CLI.";
+      pushLog(
+        data.org
+          ? `Connected ${data.org.alias || data.org.username} · ${state.orgs.length} orgs`
+          : "No org connected",
+        data.org ? "ok" : "error"
+      );
+      render();
+      onTabEnter();
+    } catch (e) {
+      state.error = e.message;
+      pushLog(e.message, "error");
+      render();
+    }
+  }
+
+  boot();
+
+  document.addEventListener("click", (e) => {
+    if (!e.target.closest("#idContextMenu") && !e.target.closest(".record-id-link")) {
+      hideIdMenu();
+    }
+    if (state.historyOpen && !e.target.closest("#historyPick")) {
+      state.historyOpen = false;
+      const dd = document.getElementById("historyDropdown");
+      const pick = document.getElementById("historyPick");
+      if (dd) dd.classList.add("hidden");
+      if (pick) pick.classList.remove("open");
+    }
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      hideIdMenu();
+      if (state.historyOpen) {
+        state.historyOpen = false;
+        const dd = document.getElementById("historyDropdown");
+        const pick = document.getElementById("historyPick");
+        if (dd) dd.classList.add("hidden");
+        if (pick) pick.classList.remove("open");
+      }
+    }
+  });
+})();

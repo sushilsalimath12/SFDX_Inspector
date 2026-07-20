@@ -1,0 +1,170 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Org Live Heat Map</title>
+  <link rel="stylesheet" href="/monitor.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="pulse-dot" id="connDot" title="stream status"></span>
+      <div class="brand-txt">
+        <h1>Org Live Heat Map</h1>
+        <span class="sub" id="orgLabel">connecting…</span>
+      </div>
+    </div>
+
+    <div class="mode-switch" role="tablist" aria-label="Data source">
+      <button class="mode-btn active" data-mode="sim" id="btnSim">Simulation</button>
+      <button class="mode-btn" data-mode="live" id="btnLive">Live Org</button>
+    </div>
+
+    <div class="topbar-right">
+      <div class="org-picker" title="Choose a connected Salesforce CLI org">
+        <span class="org-picker-ico">⛁</span>
+        <select id="orgSelect">
+          <option value="">Default org</option>
+        </select>
+      </div>
+      <button class="ghost-btn" id="btnSound" title="Toggle failure alert sound">🔕 Alerts</button>
+      <button class="ghost-btn" id="btnAutoRoll" title="When on, auto-scroll to new failures and activity">Roll screen: Off</button>
+      <button class="ghost-btn" id="btnPause" title="Pause / resume stream">⏸ Pause</button>
+      <button class="ghost-btn" id="btnRefresh" title="Reload orgs, reset the board & reconnect fresh"><span class="refresh-ico">↻</span> <span id="btnRefreshLabel">Refresh</span></button>
+      <div class="clock" id="clock">--:--:--</div>
+    </div>
+  </header>
+
+  <div class="alert-banner" id="alertBanner" hidden>
+    <span class="alert-ico">⚠</span>
+    <span id="alertText">Failure detected</span>
+  </div>
+
+  <aside class="incident-rail" id="incidentRail" hidden aria-label="Active incidents">
+    <div class="incident-rail-head">
+      <span class="incident-rail-title">Active incidents</span>
+      <span class="incident-rail-count" id="incidentCount">0</span>
+      <button type="button" class="ghost-btn incident-clear" id="btnClearIncidents" title="Dismiss all">Clear</button>
+    </div>
+    <div class="incident-rail-list" id="incidentList"></div>
+  </aside>
+
+  <section class="flex-meter" id="flexMeter" title="Async Apex flex queue (Holding jobs)">
+    <div class="flex-meter-lbl">Flex queue pressure</div>
+    <div class="flex-meter-track"><div class="flex-meter-fill" id="flexMeterFill"></div></div>
+    <div class="flex-meter-val" id="flexMeterVal">0 holding</div>
+  </section>
+
+  <section class="exec-strip" id="execStrip" aria-label="Executive summary">
+    <div class="exec-mode" id="execMode" title="Data source honesty">SIMULATION</div>
+    <div class="exec-health">
+      <span class="exec-health-dot" id="execHealthDot"></span>
+      <div>
+        <div class="exec-health-lbl">Org pulse</div>
+        <div class="exec-health-val" id="execHealth">—</div>
+      </div>
+    </div>
+    <div class="exec-stat">
+      <div class="exec-health-lbl">Data completeness</div>
+      <div class="exec-health-val" id="execComplete">—</div>
+    </div>
+    <div class="exec-stat">
+      <div class="exec-health-lbl">Flex queue</div>
+      <div class="exec-health-val" id="execFlex">—</div>
+    </div>
+    <div class="exec-risks">
+      <div class="exec-health-lbl">Top risks now</div>
+      <div class="exec-risk-list" id="execRisks">Awaiting data…</div>
+    </div>
+  </section>
+
+  <section class="kpis" id="kpis">
+    <div class="kpi" data-k="executing"><div class="kpi-val" id="kExecuting">0</div><div class="kpi-lbl">Executing now</div></div>
+    <div class="kpi ok" data-k="success"><div class="kpi-val" id="kSuccess">0</div><div class="kpi-lbl">Success</div></div>
+    <div class="kpi bad" data-k="failed"><div class="kpi-val" id="kFailed">0</div><div class="kpi-lbl">Failed</div></div>
+    <div class="kpi" data-k="rate"><div class="kpi-val" id="kRate">100%</div><div class="kpi-lbl">Success rate</div></div>
+    <div class="kpi" data-k="callouts" title="External callouts running now, plus any observed in the last 60s"><div class="kpi-val" id="kCallouts">0</div><div class="kpi-lbl">Callouts (60s)</div></div>
+    <div class="kpi" data-k="tpm"><div class="kpi-val" id="kTpm">0</div><div class="kpi-lbl">Executions / min</div></div>
+  </section>
+
+  <main class="stage">
+    <div class="heat-wrap">
+      <div class="lanes-board" id="lanes">
+        <div class="lanes-band">
+          <div class="lanes-band-title">Always-on core · fixed rows</div>
+          <div class="lanes lanes-core" id="lanesCore"></div>
+        </div>
+        <div class="lanes-band">
+          <div class="lanes-band-title">Extended · debug / Event Monitoring</div>
+          <div class="lanes lanes-ext" id="lanesExt"></div>
+        </div>
+      </div>
+      <div class="legend">
+        <span><i class="sw running"></i>Running</span>
+        <span><i class="sw success"></i>Success</span>
+        <span><i class="sw failed"></i>Failed</span>
+        <span><i class="sw queued"></i>Queued</span>
+        <span><i class="sw idle"></i>Idle</span>
+        <span class="legend-note">Screen stays static · turn on “Roll screen” to auto-scroll to failures</span>
+      </div>
+    </div>
+
+    <aside class="audit-wrap" aria-label="Org live audit">
+      <div class="audit-head">
+        <div>
+          <h2>Org Live Audit</h2>
+          <div class="audit-sub">Realtime activity with detail</div>
+        </div>
+        <div class="audit-actions">
+          <button type="button" class="ghost-btn" id="btnExportCsv" title="Export incidents &amp; audit to CSV">Export CSV</button>
+          <span class="feed-count" id="feedCount">0</span>
+        </div>
+      </div>
+      <div class="pressure-card">
+        <div class="pressure-head">
+          <span class="pressure-title">Org pressure</span>
+          <span class="pressure-val" id="pressureVal">—</span>
+        </div>
+        <canvas class="pressure-canvas" id="pressureCanvas" width="320" height="64"></canvas>
+        <div class="pressure-hint" id="pressureHint">API · async · flex · failures</div>
+      </div>
+      <div class="cell-detail" id="cellDetail" hidden>
+        <div class="cell-detail-head">
+          <span id="cellDetailTitle">Detail</span>
+          <button type="button" class="ghost-btn" id="btnCloseDetail">Close</button>
+        </div>
+        <pre class="cell-detail-body" id="cellDetailBody"></pre>
+      </div>
+      <ul class="feed audit-feed" id="feed"></ul>
+    </aside>
+  </main>
+
+  <section class="insights">
+    <div class="trend-card reliability-card">
+      <div class="trend-head">
+        <div>
+          <span class="trend-title">Reliability · Pass vs Fail</span>
+          <span class="trend-sub" id="reliabilitySub">exec pulse · last 5 min</span>
+        </div>
+        <span class="reliability-rate" id="reliabilityRate" title="Success rate over the window">—</span>
+      </div>
+      <canvas class="trend-canvas reliability-canvas" id="reliabilityCanvas"></canvas>
+      <div class="reliability-legend">
+        <span><i class="sw success"></i>Passed</span>
+        <span><i class="sw failed"></i>Failed</span>
+        <span class="reliability-hint" id="reliabilityHint">CTO view — is the org healthy right now?</span>
+      </div>
+    </div>
+    <div class="limits-wrap">
+      <div class="limits-head">
+        <span class="limits-title">Governor limits</span>
+        <span class="limits-asof" id="limitsAsOf">awaiting data…</span>
+      </div>
+      <div class="limits-bar" id="limitsBar"></div>
+    </div>
+  </section>
+
+  <script src="/monitor.js"></script>
+</body>
+</html>

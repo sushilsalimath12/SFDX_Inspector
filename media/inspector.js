@@ -16,6 +16,59 @@
   const NAV_WIDTH_MAX = 480;
   const QUERY_HISTORY_KEY = "sushilSfInspector.queryHistory";
   const QUERY_HISTORY_MAX = 10;
+  const FONT_KEY = "sushilSfInspector.uiFont";
+  const FONT_OPTIONS = [
+    { id: "system", label: "System UI", stack: 'system-ui, "Segoe UI", sans-serif' },
+    { id: "segoe", label: "Segoe UI", stack: '"Segoe UI", Tahoma, sans-serif' },
+    { id: "arial", label: "Arial", stack: "Arial, Helvetica, sans-serif" },
+    { id: "verdana", label: "Verdana", stack: "Verdana, Geneva, sans-serif" },
+    { id: "tahoma", label: "Tahoma", stack: "Tahoma, Geneva, sans-serif" },
+    { id: "trebuchet", label: "Trebuchet MS", stack: '"Trebuchet MS", Helvetica, sans-serif' },
+    { id: "calibri", label: "Calibri", stack: "Calibri, Candara, sans-serif" },
+    { id: "georgia", label: "Georgia", stack: 'Georgia, "Times New Roman", serif' },
+    { id: "cambria", label: "Cambria", stack: "Cambria, Georgia, serif" },
+    { id: "garamond", label: "Garamond", stack: 'Garamond, "Times New Roman", serif' },
+    { id: "palatino", label: "Palatino", stack: '"Palatino Linotype", Palatino, serif' },
+    { id: "times", label: "Times New Roman", stack: '"Times New Roman", Times, serif' },
+    { id: "consolas", label: "Consolas", stack: 'Consolas, "Courier New", monospace' },
+    { id: "cascadia", label: "Cascadia Code", stack: '"Cascadia Code", Consolas, monospace' },
+    { id: "courier", label: "Courier New", stack: '"Courier New", Courier, monospace' },
+  ];
+
+  function loadFontId() {
+    const saved = localStorage.getItem(FONT_KEY);
+    if (saved && FONT_OPTIONS.some((f) => f.id === saved)) return saved;
+    return "system";
+  }
+
+  function fontStackFor(id) {
+    return (FONT_OPTIONS.find((f) => f.id === id) || FONT_OPTIONS[0]).stack;
+  }
+
+  function applyFont() {
+    const stack = fontStackFor(state.font);
+    const root = document.documentElement;
+    root.style.setProperty("--sans", stack);
+    // Keep code/SOQL readable: monospace picks also drive --mono; others keep a solid mono fallback.
+    const isMono = /monospace/i.test(stack);
+    root.style.setProperty(
+      "--mono",
+      isMono ? stack : '"Cascadia Code", Consolas, "Courier New", monospace'
+    );
+    try {
+      localStorage.setItem(FONT_KEY, state.font);
+    } catch {
+      /* ignore */
+    }
+  }
+
+  function setFont(id) {
+    if (!FONT_OPTIONS.some((f) => f.id === id)) return;
+    state.font = id;
+    applyFont();
+    const sel = document.getElementById("fontSelect");
+    if (sel && sel.value !== id) sel.value = id;
+  }
 
   function loadZoom() {
     const saved = localStorage.getItem(ZOOM_KEY);
@@ -114,7 +167,13 @@
   }
 
   function applyZoom() {
-    document.body.style.zoom = state.zoom / 100;
+    // Clear legacy body zoom (causes black empty bands when zoomed out).
+    document.body.style.zoom = "";
+    if (app) {
+      // Never scale the Heat Map iframe — outer scale blurs all lane text.
+      const z = state.tab === "heatmap" ? 1 : state.zoom / 100;
+      app.style.setProperty("--inspector-zoom", String(z));
+    }
     localStorage.setItem(ZOOM_KEY, String(state.zoom));
   }
 
@@ -130,8 +189,9 @@
   }
 
   const state = {
-    tab: app?.dataset.initialTab || "home",
+    tab: app?.dataset.initialTab || "export",
     theme: app?.dataset.theme || "dark",
+    font: loadFontId(),
     zoom: loadZoom(),
     navWidth: loadNavWidth(),
     org: null,
@@ -145,8 +205,8 @@
     suggestIndex: 0,
     selectedObject: null,
     describe: null,
+    users: [],
     showAll: null,
-    users: null,
     orgInfo: null,
     importPreview: null,
     restResult: null,
@@ -159,7 +219,18 @@
     historyOpen: false,
     pending: {},
     error: null,
+    heatApiBase: null,
+    heatOrg: "",
   };
+
+  // After CSP remount, host injects data-heat-api so the iframe can load immediately.
+  {
+    const seeded = app?.dataset?.heatApi || "";
+    if (seeded) {
+      state.heatApiBase = seeded;
+      state.heatOrg = state.org?.alias || "";
+    }
+  }
 
   function pushLog(message, level = "info") {
     const ts = new Date().toLocaleTimeString();
@@ -220,9 +291,16 @@
 
   window.addEventListener("message", (event) => {
     const msg = event.data;
+    // Logs from the embedded Heat Map iframe (same board, Activity / Trace rail).
+    if (msg && msg.source === "sushil-heatmap") {
+      pushLog(msg.message || msg.text || "Heat Map event", msg.level || "info");
+      return;
+    }
     if (msg.type === "navigate" && msg.tab) {
       state.tab = msg.tab;
+      state.error = null;
       render();
+      onTabEnter();
       return;
     }
     if (msg.requestId && state.pending[msg.requestId]) {
@@ -251,7 +329,6 @@
   }
 
   const titles = {
-    home: "Inspector Home",
     export: "Data Export",
     import: "Data Import",
     showAll: "Show All Data",
@@ -259,7 +336,7 @@
     users: "Users",
     rest: "REST Explorer",
     org: "Org & Limits",
-    shortcuts: "Setup Shortcuts",
+    heatmap: "Org Live Heat Map",
   };
 
   function render() {
@@ -294,7 +371,6 @@
           </button>
         </div>
         <div class="nav-links">
-          ${navBtn("home", "Home")}
           ${navBtn("export", "Data Export")}
           ${navBtn("import", "Data Import")}
           ${navBtn("showAll", "Show All Data")}
@@ -302,8 +378,7 @@
           ${navBtn("users", "Users")}
           ${navBtn("rest", "REST Explorer")}
           ${navBtn("org", "Org & Limits")}
-          ${navBtn("shortcuts", "Shortcuts")}
-          <button type="button" class="nav-btn heat-nav" id="navHeatMap">Org Live Heat Map</button>
+          ${navBtn("heatmap", "Org Live Heat Map")}
         </div>
         <div class="activity-panel">
           <div class="activity-head">
@@ -313,6 +388,13 @@
           <div class="activity-log" id="activityLog"></div>
         </div>
         <div class="nav-foot">
+          <label class="font-picker-label" for="fontSelect">UI font</label>
+          <select id="fontSelect" class="font-select" title="Choose UI font">
+            ${FONT_OPTIONS.map(
+              (f) =>
+                `<option value="${f.id}" ${state.font === f.id ? "selected" : ""} style="font-family:${f.stack}">${f.label}</option>`
+            ).join("")}
+          </select>
           <div class="theme-toggle">
             <button data-theme-set="dark" class="${state.theme === "dark" ? "active" : ""}">Dark</button>
             <button data-theme-set="light" class="${state.theme === "light" ? "active" : ""}">Light</button>
@@ -327,15 +409,19 @@
         aria-label="Resize sidebar"
         title="Drag to resize · double-click to reset"
       ></div>
-      <section class="main">
-        <div class="topbar">
+      <section class="main ${state.tab === "heatmap" ? "main-heatmap" : ""}">
+        <div class="topbar ${state.tab === "heatmap" ? "topbar-heatmap" : ""}">
           <h1>${titles[state.tab] || "Inspector"}</h1>
           <div class="topbar-actions org-bar">
-            <div class="zoom-controls" title="Zoom in / out">
+            ${
+              state.tab === "heatmap"
+                ? ""
+                : `<div class="zoom-controls" title="Zoom in / out">
               <button type="button" class="zoom-btn" id="zoomOut" aria-label="Zoom out" ${state.zoom <= ZOOM_MIN ? "disabled" : ""}>−</button>
               <span class="zoom-level" id="zoomLevel">${state.zoom}%</span>
               <button type="button" class="zoom-btn" id="zoomIn" aria-label="Zoom in" ${state.zoom >= ZOOM_MAX ? "disabled" : ""}>+</button>
-            </div>
+            </div>`
+            }
             <span class="org-count-badge" title="Salesforce CLI authenticated orgs">${orgCount} org${orgCount === 1 ? "" : "s"}</span>
             <label class="org-picker-label">Target org</label>
             <select id="orgSelect" class="org-select" title="Choose authenticated org">
@@ -345,7 +431,7 @@
             <button class="btn secondary" id="btnRefresh"><span id="btnRefreshLabel">Refresh Orgs</span></button>
           </div>
         </div>
-        <div class="content" id="content">${renderTab()}</div>
+        <div class="content ${state.tab === "heatmap" ? "content-heatmap" : ""}" id="content">${renderTab()}</div>
       </section>
     `;
 
@@ -355,26 +441,22 @@
   }
 
   function navBtn(id, label) {
-    return `<button data-nav="${id}" class="${state.tab === id ? "active" : ""}">${label}</button>`;
+    const heat = id === "heatmap" ? " heat-nav" : "";
+    return `<button data-nav="${id}" class="${state.tab === id ? "active" : ""}${heat}">${label}</button>`;
   }
 
   function openHeatMapFromUi() {
-    try {
-      vscode.postMessage({ type: "openHeatMap" });
-      pushLog("Opening Org Live Heat Map…", "ok");
-    } catch (e) {
-      showError(e.message || "Could not open Heat Map");
-    }
+    state.tab = "heatmap";
+    state.error = null;
+    pushLog("Opening Org Live Heat Map…", "ok");
+    render();
+    onTabEnter();
   }
 
   function bindCommon() {
     app.querySelectorAll("[data-nav]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const tab = btn.getAttribute("data-nav");
-        if (tab === "heatmap") {
-          openHeatMapFromUi();
-          return;
-        }
         state.tab = tab;
         state.error = null;
         pushLog(`Open ${state.tab}`);
@@ -382,7 +464,6 @@
         onTabEnter();
       });
     });
-    document.getElementById("navHeatMap")?.addEventListener("click", openHeatMapFromUi);
     app.querySelectorAll("[data-theme-set]").forEach((btn) => {
       btn.addEventListener("click", async () => {
         const theme = btn.getAttribute("data-theme-set");
@@ -394,6 +475,10 @@
           showError(e.message);
         }
       });
+    });
+    document.getElementById("fontSelect")?.addEventListener("change", (e) => {
+      setFont(e.target.value);
+      pushLog(`UI font → ${FONT_OPTIONS.find((f) => f.id === e.target.value)?.label || e.target.value}`);
     });
     document.getElementById("zoomOut")?.addEventListener("click", () => setZoom(state.zoom - ZOOM_STEP));
     document.getElementById("zoomIn")?.addEventListener("click", () => setZoom(state.zoom + ZOOM_STEP));
@@ -508,25 +593,28 @@
     });
   }
 
+  function errorBannerHtml(msg) {
+    return `<div class="banner error"><span class="banner-msg">${esc(msg)}</span><button type="button" class="banner-dismiss" data-dismiss-error title="Dismiss" aria-label="Dismiss">×</button></div>`;
+  }
+
+  function dismissErrorBanner(btn) {
+    state.error = null;
+    const banner = btn?.closest?.(".banner.error");
+    if (banner) banner.remove();
+  }
+
   function showError(msg) {
     state.error = msg;
     pushLog(msg, "error");
     const c = document.getElementById("content");
     if (c && !c.querySelector(".banner.error")) {
-      c.insertAdjacentHTML(
-        "afterbegin",
-        `<div class="banner error">${esc(msg)}</div>`
-      );
+      c.insertAdjacentHTML("afterbegin", errorBannerHtml(msg));
     }
   }
 
   function renderTab() {
-    const err = state.error
-      ? `<div class="banner error">${esc(state.error)}</div>`
-      : "";
+    const err = state.error ? errorBannerHtml(state.error) : "";
     switch (state.tab) {
-      case "home":
-        return err + renderHome();
       case "export":
         return err + renderExport();
       case "import":
@@ -541,36 +629,32 @@
         return err + renderRest();
       case "org":
         return err + renderOrg();
-      case "shortcuts":
-        return err + renderShortcuts();
+      case "heatmap":
+        return err + renderHeatMap();
       default:
-        return err + renderHome();
+        return err + renderExport();
     }
   }
 
-  function renderHome() {
-    const cards = [
-      ["heatmap", "Org Live Heat Map", "Real-time org pulse: async Apex, flows, failures, reliability — war-room view."],
-      ["export", "Data Export", "Run SOQL with multi-tabs, results grid, and CSV export."],
-      ["import", "Data Import", "Insert, update, upsert, or delete records from CSV (prod writes locked by default)."],
-      ["showAll", "Show All Data", "Paste a record Id and inspect every field value."],
-      ["objects", "Objects", "Browse sObjects and field metadata like describe."],
-      ["users", "Users", "Search users, profiles, and roles quickly."],
-      ["rest", "REST Explorer", "Call any Salesforce REST endpoint with auth handled."],
-      ["org", "Org & Limits", "Org identity, API version, and governor limits."],
-      ["shortcuts", "Shortcuts", "Jump to Setup pages in the browser."],
-    ];
+  function renderHeatMap() {
+    if (!state.heatApiBase) {
+      return `
+        <div class="heatmap-boot">
+          <div class="banner info">Starting Org Live Heat Map… Activity / Trace on the left will show connection logs.</div>
+          <div class="heatmap-boot-spin" aria-hidden="true"></div>
+        </div>`;
+    }
+    const org = encodeURIComponent(state.org?.alias || state.heatOrg || "");
+    const src = `${state.heatApiBase.replace(/\/$/, "")}/monitor?embed=1&org=${org}`;
     return `
-      <div class="banner info">Developer productivity toolkit for Salesforce — SFDX Inspector. Uses your Salesforce CLI authenticated orgs. Production Data Import is blocked unless you explicitly allow it in Settings.</div>
-      <div class="home-grid">
-        ${cards
-          .map(
-            ([id, title, desc]) =>
-              `<div class="card ${id === "heatmap" ? "card-hero" : ""}" data-nav="${id}"><h3>${title}</h3><p>${desc}</p></div>`
-          )
-          .join("")}
-      </div>
-    `;
+      <div class="heatmap-embed">
+        <iframe
+          id="heatFrame"
+          title="Org Live Heat Map"
+          src="${esc(src)}"
+          allow="clipboard-read; clipboard-write"
+        ></iframe>
+      </div>`;
   }
 
   function renderExport() {
@@ -662,7 +746,7 @@
               </div>`
             : state.soqlCollapsed
               ? `<div class="banner info">SOQL workspace hidden — expand to edit or run a query. Or load one from history below.</div>`
-              : `<div class="banner info">Tip: after <code>SELECT</code> you get field suggestions; after <code>FROM</code> you get object suggestions. Place the cursor between <code>SELECT</code> and <code>FROM</code> and press <code>Ctrl+Shift</code> to insert all fields. Use <strong>History</strong> to reload tagged queries.</div>`
+              : `<div class="banner info">Tip: after <code>SELECT</code> you get field suggestions; after <code>FROM</code> you get object suggestions. Place the caret between <code>SELECT</code> and <code>FROM</code> and press <code>Ctrl+Shift</code> to insert all fields. Use <strong>History</strong> to reload tagged queries.</div>`
         }
       </div>
     `;
@@ -987,36 +1071,42 @@
   }
 
   function renderUsers() {
-    const users = state.users || [];
+    const rows = state.users || [];
     return `
       <div class="stack">
-        <div class="panel row">
-          <input id="userSearch" placeholder="Search name, username, email…" style="flex:1" />
-          <button class="btn" id="searchUsers">Search</button>
+        <div class="panel stack">
+          <div class="row">
+            <input id="userSearch" class="grow" placeholder="Search name, username, or email — blank shows recent active users" />
+            <button class="btn" id="runUserSearch">Search</button>
+          </div>
         </div>
-        <div class="grid-wrap">
-          <table class="data">
-            <thead><tr><th>Name</th><th>Username</th><th>Email</th><th>Active</th><th>Profile</th><th>Role</th><th>Id</th></tr></thead>
-            <tbody>
-              ${users
-                .map(
-                  (u) =>
-                    `<tr>
-                      <td>${esc(u.Name)}</td>
-                      <td>${esc(u.Username)}</td>
-                      <td>${esc(u.Email)}</td>
-                      <td>${u.IsActive}</td>
-                      <td>${esc(u["Profile.Name"] || u.Profile?.Name || "")}</td>
-                      <td>${esc(u["UserRole.Name"] || u.UserRole?.Name || "")}</td>
-                      <td>${esc(u.Id)}</td>
-                    </tr>`
-                )
-                .join("")}
-            </tbody>
-          </table>
+        <div class="panel">
+          <div class="grid-wrap" style="max-height:calc(100vh - 220px)">
+            <table class="data">
+              <thead><tr><th>Name</th><th>Username</th><th>Email</th><th>Profile</th><th>Role</th><th>Active</th><th></th></tr></thead>
+              <tbody>
+                ${
+                  rows.length
+                    ? rows
+                        .map(
+                          (u) => `<tr>
+                            <td>${esc(u.Name)}</td>
+                            <td>${esc(u.Username)}</td>
+                            <td>${esc(u.Email)}</td>
+                            <td>${esc(u.Profile?.Name || "")}</td>
+                            <td>${esc(u.UserRole?.Name || "")}</td>
+                            <td>${u.IsActive}</td>
+                            <td><button class="btn secondary open-user" data-id="${esc(u.Id)}">Open</button></td>
+                          </tr>`
+                        )
+                        .join("")
+                    : `<tr><td colspan="7" class="empty">No users loaded.</td></tr>`
+                }
+              </tbody>
+            </table>
+          </div>
         </div>
-      </div>
-    `;
+      </div>`;
   }
 
   function renderRest() {
@@ -1087,66 +1177,15 @@
     `;
   }
 
-  function renderShortcuts() {
-    const base = state.org?.instanceUrl || "";
-    const links = [
-      ["Setup Home", "/lightning/setup/SetupOneHome/home"],
-      ["Object Manager", "/lightning/setup/ObjectManager/home"],
-      ["Users", "/lightning/setup/ManageUsers/home"],
-      ["Profiles", "/lightning/setup/EnhancedProfiles/home"],
-      ["Permission Sets", "/lightning/setup/PermSets/home"],
-      ["Flows", "/lightning/setup/Flows/home"],
-      ["Apex Classes", "/lightning/setup/ApexClasses/home"],
-      ["Apex Triggers", "/lightning/setup/ApexTriggers/home"],
-      ["Custom Metadata", "/lightning/setup/CustomMetadata/home"],
-      ["Named Credentials", "/lightning/setup/NamedCredential/home"],
-      ["Debug Logs", "/lightning/setup/ApexDebugLogs/home"],
-      ["Installed Packages", "/lightning/setup/ImportedPackage/home"],
-    ];
-    return `
-      <div class="panel shortcuts">
-        ${
-          base
-            ? links
-                .map(
-                  ([label, path]) =>
-                    `<a href="#" data-url="${esc(base + path)}">${esc(label)}</a>`
-                )
-                .join("")
-            : `<div class="banner error">Connect an org to enable shortcuts.</div>`
-        }
-      </div>
-    `;
-  }
-
   function bindTab() {
-    if (state.tab === "home") {
-      app.querySelectorAll(".card[data-nav]").forEach((el) => {
-        el.addEventListener("click", () => {
-          const tab = el.getAttribute("data-nav");
-          if (tab === "heatmap") {
-            openHeatMapFromUi();
-            return;
-          }
-          state.tab = tab;
-          render();
-          onTabEnter();
-        });
-      });
-    }
     if (state.tab === "export") bindExport();
     if (state.tab === "import") bindImport();
     if (state.tab === "showAll") bindShowAll();
     if (state.tab === "objects") bindObjects();
     if (state.tab === "users") bindUsers();
     if (state.tab === "rest") bindRest();
-    if (state.tab === "shortcuts") {
-      app.querySelectorAll("[data-url]").forEach((a) => {
-        a.addEventListener("click", (e) => {
-          e.preventDefault();
-          request("openExternal", { url: a.getAttribute("data-url") });
-        });
-      });
+    if (state.tab === "heatmap") {
+      /* iframe is self-contained; logs arrive via postMessage */
     }
   }
 
@@ -1558,7 +1597,7 @@
     const soql = input.value;
     const cursor = input.selectionStart ?? 0;
     if (!isCursorBetweenSelectAndFrom(soql, cursor)) {
-      if (meta) meta.textContent = "Place cursor between SELECT and FROM, then press Ctrl+Shift to insert all fields";
+      if (meta) meta.textContent = "Place caret between SELECT and FROM, then press Ctrl+Shift to insert all fields";
       return false;
     }
     const objectName = getFromObjectName(soql);
@@ -1765,19 +1804,27 @@
 
   function bindUsers() {
     const run = async () => {
-      const term = document.getElementById("userSearch")?.value || "";
       try {
-        state.users = await request("searchUsers", { term });
+        state.users = await request("searchUsers", {
+          term: document.getElementById("userSearch")?.value || "",
+        });
         state.error = null;
         render();
       } catch (e) {
         showError(e.message);
       }
     };
-    document.getElementById("searchUsers")?.addEventListener("click", run);
+    document.getElementById("runUserSearch")?.addEventListener("click", run);
     document.getElementById("userSearch")?.addEventListener("keydown", (e) => {
       if (e.key === "Enter") run();
     });
+    app.querySelectorAll(".open-user").forEach((btn) =>
+      btn.addEventListener("click", () => {
+        const base = state.org?.instanceUrl || "";
+        const id = btn.getAttribute("data-id");
+        if (base && id) request("openExternal", { url: `${base.replace(/\/$/, "")}/${id}` });
+      })
+    );
   }
 
   function bindRest() {
@@ -1814,6 +1861,14 @@
         showError(e.message);
       }
     }
+    if (state.tab === "users" && !(state.users || []).length) {
+      try {
+        state.users = await request("searchUsers", { term: "" });
+        render();
+      } catch (e) {
+        showError(e.message);
+      }
+    }
     if (state.tab === "org") {
       try {
         state.orgInfo = await request("getOrgInfo");
@@ -1822,17 +1877,46 @@
         showError(e.message);
       }
     }
-    if (state.tab === "users" && !state.users) {
+    if (state.tab === "heatmap") {
       try {
-        state.users = await request("searchUsers", { term: "" });
-        render();
+        // Seeded by host after CSP pin remount — skip host request and render iframe.
+        if (state.heatApiBase && document.getElementById("heatFrame")) {
+          return;
+        }
+        if (state.heatApiBase && !document.getElementById("heatFrame")) {
+          pushLog(
+            `Heat Map connected · ${state.heatOrg || state.org?.alias || "default org"} · host ready`,
+            "ok"
+          );
+          render();
+          return;
+        }
+        pushLog("Starting Org Live Heat Map host…");
+        const data = await request("ensureHeatMapHost", {
+          org: state.org?.alias || "",
+        });
+        const nextBase = data?.apiBase || "";
+        const nextOrg = data?.org || state.org?.alias || "";
+        const changed =
+          nextBase !== state.heatApiBase || nextOrg !== state.heatOrg;
+        state.heatApiBase = nextBase;
+        state.heatOrg = nextOrg;
+        pushLog(
+          `Heat Map connected · ${state.heatOrg || "default org"} · host ready`,
+          "ok"
+        );
+        if (changed || !document.getElementById("heatFrame")) {
+          render();
+        }
       } catch (e) {
-        showError(e.message);
+        showError(e.message || "Could not start Heat Map");
+        pushLog(e.message || "Heat Map host failed", "error");
       }
     }
   }
 
   async function boot() {
+    applyFont();
     applyZoom();
     applyNavWidth();
     render();
@@ -1859,6 +1943,14 @@
   }
 
   boot();
+
+  app.addEventListener("click", (e) => {
+    const dismissBtn = e.target.closest("[data-dismiss-error]");
+    if (dismissBtn) {
+      e.preventDefault();
+      dismissErrorBanner(dismissBtn);
+    }
+  });
 
   document.addEventListener("click", (e) => {
     if (!e.target.closest("#idContextMenu") && !e.target.closest(".record-id-link")) {

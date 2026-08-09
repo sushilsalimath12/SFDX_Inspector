@@ -19,8 +19,16 @@
 }
 
 * { box-sizing: border-box; }
-html, body {
-  margin: 0; height: 100%;
+html {
+  margin: 0;
+  height: 100%;
+  overflow: hidden;
+}
+body {
+  margin: 0;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
   background:
     radial-gradient(1200px 600px at 80% -10%, rgba(77,163,255,0.08), transparent 60%),
     radial-gradient(900px 500px at 0% 110%, rgba(47,209,122,0.06), transparent 55%),
@@ -30,19 +38,52 @@ html, body {
   font-size: 13px;
   overflow: hidden;
 }
-body { display: flex; flex-direction: column; height: 100vh; }
+/* Board zoom via CSS zoom (Chromium) — keeps text crisp. Avoid transform:scale blur. */
+.app-shell {
+  --monitor-zoom: 1;
+  flex: 1 1 auto;
+  min-height: 0;
+  width: 100%;
+  height: 100%;
+  overflow-x: hidden;
+  overflow-y: auto;
+  zoom: var(--monitor-zoom);
+}
+.app-shell-inner {
+  display: flex;
+  flex-direction: column;
+  min-height: 100%;
+  height: 100%;
+}
 
 /* ---------------- Top bar ---------------- */
 .topbar {
   display: flex; align-items: center; gap: 20px;
   padding: 12px 22px;
-  background: linear-gradient(180deg, rgba(18,26,43,0.95), rgba(10,14,23,0.85));
+  background: var(--panel);
   border-bottom: 1px solid var(--border);
-  backdrop-filter: blur(6px);
+  flex: 0 0 auto;
+  z-index: 2;
 }
 .brand { display: flex; align-items: center; gap: 12px; min-width: 260px; }
-.brand-txt h1 { margin: 0; font-size: 16px; letter-spacing: 0.4px; font-weight: 700; }
-.brand-txt .sub { font-size: 11px; color: var(--text-dim); font-family: var(--mono); }
+.brand-txt h1 {
+  margin: 0;
+  font-size: 16px;
+  letter-spacing: 0.4px;
+  font-weight: 700;
+  color: var(--text);
+  text-shadow: none;
+  filter: none;
+  -webkit-font-smoothing: antialiased;
+}
+.brand-txt .sub {
+  font-size: 11px;
+  color: var(--text-dim);
+  font-family: var(--mono);
+  text-shadow: none;
+  filter: none;
+  -webkit-font-smoothing: antialiased;
+}
 .pulse-dot {
   width: 12px; height: 12px; border-radius: 50%;
   background: var(--warn); box-shadow: 0 0 0 0 rgba(255,176,32,0.7);
@@ -60,7 +101,70 @@ body { display: flex; flex-direction: column; height: 100vh; }
 }
 .mode-btn.active { background: var(--accent); color: #04101f; box-shadow: 0 4px 14px rgba(77,163,255,0.35); }
 
-.topbar-right { margin-left: auto; display: flex; align-items: center; gap: 10px; }
+.topbar-right { margin-left: auto; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.zoom-controls {
+  display: flex;
+  align-items: center;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  overflow: hidden;
+  background: var(--panel);
+}
+.zoom-btn {
+  min-width: 28px;
+  padding: 4px 8px;
+  font-size: 16px;
+  line-height: 1;
+  border: 0;
+  background: transparent;
+  color: var(--text-dim);
+  cursor: pointer;
+  font-family: inherit;
+}
+.zoom-btn:hover:not(:disabled) {
+  background: var(--bg-2);
+  color: var(--accent);
+}
+.zoom-btn:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+.zoom-level {
+  min-width: 42px;
+  text-align: center;
+  font-size: 11px;
+  color: var(--text-mute);
+  padding: 0 4px;
+  user-select: none;
+  border-left: 1px solid var(--border);
+  border-right: 1px solid var(--border);
+  font-family: var(--mono);
+}
+.ide-switch {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 3px 8px 3px 10px;
+}
+.ide-switch-lbl {
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.4px;
+  color: var(--text-mute);
+}
+.ide-switch select {
+  background: transparent;
+  border: 0;
+  color: var(--text);
+  font-size: 12px;
+  max-width: 160px;
+  cursor: pointer;
+  outline: none;
+}
+.ide-switch select option { background: var(--panel-2); color: var(--text); }
 .ghost-btn {
   border: 1px solid var(--border); background: var(--panel); color: var(--text-dim);
   padding: 6px 12px; border-radius: 8px; cursor: pointer; font-size: 12px;
@@ -91,6 +195,10 @@ body { display: flex; flex-direction: column; height: 100vh; }
   color: #ffd7db;
   animation: bannerBlink 1s steps(1) infinite;
 }
+/* IDE webviews: class `display:flex` otherwise wins over the hidden attribute. */
+.alert-banner[hidden] {
+  display: none !important;
+}
 .alert-ico { font-size: 16px; }
 @keyframes bannerBlink { 50% { background: linear-gradient(90deg, rgba(255,77,94,0.42), rgba(255,77,94,0.12)); } }
 
@@ -100,6 +208,9 @@ body { display: flex; flex-direction: column; height: 100vh; }
   padding: 8px 22px 10px;
   background: rgba(255, 77, 94, 0.1);
   border-bottom: 1px solid rgba(255, 77, 94, 0.45);
+}
+.incident-rail[hidden] {
+  display: none !important;
 }
 .incident-rail-head {
   display: flex;
@@ -240,6 +351,76 @@ body { display: flex; flex-direction: column; height: 100vh; }
 .kpi-lbl { margin-top: 6px; font-size: 11px; color: var(--text-dim); text-transform: uppercase; letter-spacing: .6px; }
 .kpi.flash-bad { animation: kpiFlash .5s 2; }
 @keyframes kpiFlash { 50% { background: rgba(255,77,94,0.25); } }
+
+/* ---------------- Collapsible org summary (exec strip + KPIs) ---------------- */
+.summary-panel {
+  margin: 8px 12px 0;
+  border: 1px solid rgba(255, 77, 94, 0.35);
+  border-radius: 10px;
+  background: rgba(18, 26, 43, 0.55);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.03);
+  flex: 0 0 auto;
+  overflow: hidden;
+}
+.summary-panel-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 10px;
+  border-bottom: 1px solid rgba(255, 77, 94, 0.22);
+  background: rgba(255, 77, 94, 0.06);
+}
+.summary-panel.collapsed .summary-panel-head {
+  border-bottom: 0;
+}
+.summary-collapse-btn {
+  flex: none;
+  width: 26px;
+  height: 26px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 77, 94, 0.4);
+  background: rgba(10, 16, 28, 0.85);
+  color: #ffd7db;
+  cursor: pointer;
+  font-size: 11px;
+  line-height: 1;
+  padding: 0;
+}
+.summary-collapse-btn:hover {
+  border-color: var(--bad);
+  background: rgba(255, 77, 94, 0.18);
+  color: #fff;
+}
+.summary-panel-title {
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.55px;
+  text-transform: uppercase;
+  color: #ff8a96;
+}
+.summary-panel-hint {
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--text-mute);
+  cursor: pointer;
+  user-select: none;
+}
+.summary-panel-hint[hidden] {
+  display: none !important;
+}
+.summary-panel-body {
+  display: block;
+}
+.summary-panel.collapsed .summary-panel-body {
+  display: none !important;
+}
+.summary-panel .exec-strip {
+  border-bottom: 1px solid var(--border);
+  background: transparent;
+}
+.summary-panel .kpis {
+  border-bottom: 0;
+}
 
 /* ---------------- Exec summary + coverage honesty ---------------- */
 .exec-strip {
@@ -383,14 +564,21 @@ body { display: flex; flex-direction: column; height: 100vh; }
 }
 
 .stage {
-  flex: 1;
+  flex: 1 1 auto;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 360px;
+  grid-template-columns: minmax(0, 1fr) minmax(280px, 360px);
   gap: 16px;
   padding: 8px 22px 12px;
-  min-height: 0;
+  /* Keep the Future/Queueable board visible — KPI/exec strips must not collapse it. */
+  min-height: min(52vh, 520px);
+  align-items: stretch;
 }
-.heat-wrap { display: flex; flex-direction: column; min-height: 0; }
+.heat-wrap {
+  display: flex;
+  flex-direction: column;
+  min-height: 280px;
+  height: 100%;
+}
 .lanes-board {
   flex: 1;
   overflow: auto;
@@ -398,7 +586,8 @@ body { display: flex; flex-direction: column; height: 100vh; }
   flex-direction: column;
   gap: 14px;
   padding-right: 4px;
-  min-height: 0;
+  min-height: 240px;
+  max-height: none;
 }
 .lanes-band-title {
   font-size: 10px;

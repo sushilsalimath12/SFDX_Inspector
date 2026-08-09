@@ -1,7 +1,7 @@
 import * as vscode from "vscode";
 import * as path from "path";
 import * as fs from "fs";
-import { ensureMonitorHost } from "./monitorHost";
+import { ensureMonitorHost, syncMonitorTargetOrg } from "./monitorHost";
 
 function getNonce(): string {
   const chars =
@@ -13,10 +13,19 @@ function getNonce(): string {
   return text;
 }
 
+function preferredOrgAlias(): string {
+  return (
+    vscode.workspace
+      .getConfiguration("sushilSfInspector")
+      .get<string>("targetOrg") || ""
+  );
+}
+
 function buildMonitorHtml(
   webview: vscode.Webview,
   extensionUri: vscode.Uri,
-  apiBase: string
+  apiBase: string,
+  orgAlias: string
 ): string {
   const media = path.join(extensionUri.fsPath, "media");
   const htmlPath = path.join(media, "monitor.html");
@@ -28,6 +37,11 @@ function buildMonitorHtml(
     vscode.Uri.joinPath(extensionUri, "media", "monitor.js")
   );
   const nonce = getNonce();
+  const boot = {
+    apiBase,
+    preferredOrg: orgAlias || "",
+    inIde: true,
+  };
 
   html = html.replace(
     /<link rel="stylesheet" href="\/monitor\.css"\s*\/>/,
@@ -35,10 +49,20 @@ function buildMonitorHtml(
   );
   html = html.replace(
     /<script src="\/monitor\.js"><\/script>/,
-    `<script nonce="${nonce}">window.__MONITOR_API_BASE__=${JSON.stringify(
-      apiBase
-    )};</script>\n  <script nonce="${nonce}" src="${jsUri}"></script>`
+    `<script nonce="${nonce}">window.__MONITOR_BOOT__=${JSON.stringify(
+      boot
+    )};window.__MONITOR_API_BASE__=${JSON.stringify(apiBase)};</script>\n  <script nonce="${nonce}" src="${jsUri}"></script>`
   );
+
+  // Pin exact loopback origin — `127.0.0.1:*` is rejected by many IDE webview CSP parsers,
+  // which blocks EventSource and leaves Live stuck on "Connecting…".
+  let connectHost = "http://127.0.0.1:* http://localhost:*";
+  try {
+    const u = new URL(apiBase);
+    connectHost = `${u.origin} http://127.0.0.1:${u.port} http://localhost:${u.port}`;
+  } catch {
+    /* keep wildcard fallback */
+  }
 
   const csp = `<meta http-equiv="Content-Security-Policy"
     content="default-src 'none';
@@ -46,12 +70,21 @@ function buildMonitorHtml(
       script-src 'nonce-${nonce}';
       img-src ${webview.cspSource} data: blob:;
       font-src ${webview.cspSource};
-      connect-src ${webview.cspSource} http://127.0.0.1:* http://localhost:* ws://127.0.0.1:* ws://localhost:*;" />`;
+      connect-src ${webview.cspSource} ${connectHost};" />`;
 
   if (html.includes("<head>")) {
     html = html.replace("<head>", `<head>\n  ${csp}`);
   }
   return html;
+}
+
+async function closeInspectorIfOpen(): Promise<void> {
+  try {
+    const mod = await import("./inspectorPanel");
+    mod.InspectorPanel.closeIfOpen();
+  } catch {
+    /* ignore */
+  }
 }
 
 export class MonitorPanel {
@@ -62,19 +95,28 @@ export class MonitorPanel {
   private constructor(
     panel: vscode.WebviewPanel,
     private readonly extensionUri: vscode.Uri,
-    apiBase: string
+    apiBase: string,
+    orgAlias: string
   ) {
     this.panel = panel;
     this.panel.webview.html = buildMonitorHtml(
       this.panel.webview,
       extensionUri,
-      apiBase
+      apiBase,
+      orgAlias
     );
     this.panel.onDidDispose(() => this.dispose(), null, this.disposables);
     this.panel.webview.onDidReceiveMessage(
       async (msg) => {
         if (msg?.type === "openExternal" && msg.url) {
           await vscode.env.openExternal(vscode.Uri.parse(String(msg.url)));
+          return;
+        }
+        if (msg?.type === "openInspector") {
+          const tab = (msg.tab as string) || "export";
+          this.panel.dispose();
+          const { InspectorPanel } = await import("./inspectorPanel");
+          InspectorPanel.show(this.extensionUri, tab as never);
         }
       },
       null,
@@ -83,14 +125,19 @@ export class MonitorPanel {
   }
 
   public static async show(extensionUri: vscode.Uri): Promise<void> {
+    await closeInspectorIfOpen();
+
+    const orgAlias = preferredOrgAlias();
     const { baseUrl } = await ensureMonitorHost(extensionUri.fsPath);
+    syncMonitorTargetOrg(orgAlias);
 
     if (MonitorPanel.current) {
-      MonitorPanel.current.panel.reveal(vscode.ViewColumn.Beside);
+      MonitorPanel.current.panel.reveal(vscode.ViewColumn.Active);
       MonitorPanel.current.panel.webview.html = buildMonitorHtml(
         MonitorPanel.current.panel.webview,
         extensionUri,
-        baseUrl
+        baseUrl,
+        orgAlias
       );
       return;
     }
@@ -98,7 +145,7 @@ export class MonitorPanel {
     const panel = vscode.window.createWebviewPanel(
       "sushilSfInspector.heatMap",
       "Org Live Heat Map",
-      vscode.ViewColumn.Beside,
+      vscode.ViewColumn.Active,
       {
         enableScripts: true,
         retainContextWhenHidden: true,
@@ -106,12 +153,25 @@ export class MonitorPanel {
       }
     );
 
-    MonitorPanel.current = new MonitorPanel(panel, extensionUri, baseUrl);
+    MonitorPanel.current = new MonitorPanel(
+      panel,
+      extensionUri,
+      baseUrl,
+      orgAlias
+    );
+  }
+
+  /** Close the heat-map panel if open (used when switching to Inspector). */
+  public static closeIfOpen(): void {
+    if (MonitorPanel.current) {
+      MonitorPanel.current.panel.dispose();
+    }
   }
 
   public dispose(): void {
-    MonitorPanel.current = undefined;
-    this.panel.dispose();
+    if (MonitorPanel.current === this) {
+      MonitorPanel.current = undefined;
+    }
     while (this.disposables.length) {
       this.disposables.pop()?.dispose();
     }

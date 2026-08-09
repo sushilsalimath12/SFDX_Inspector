@@ -13,7 +13,45 @@ interface SfInvoker {
   prefix: string[];
 }
 
+function tryNodeRunJs(nodeExe: string, runJs: string): SfInvoker | null {
+  if (fs.existsSync(nodeExe) && fs.existsSync(runJs)) {
+    return { bin: nodeExe, prefix: ["--no-deprecation", runJs] };
+  }
+  return null;
+}
+
+/** Prefer npm-global / PATH sf over stale Program Files installs. */
 function findWindowsSfInvoker(): SfInvoker | null {
+  const npmSfRun = path.join(
+    process.env.APPDATA || "",
+    "npm",
+    "node_modules",
+    "@salesforce",
+    "cli",
+    "bin",
+    "run.js"
+  );
+  const npmNode =
+    process.env.NODE_EXE ||
+    path.join(process.env.ProgramFiles || "C:\\Program Files", "nodejs", "node.exe");
+  const fromNpm = tryNodeRunJs(npmNode, npmSfRun);
+  if (fromNpm) {
+    return fromNpm;
+  }
+
+  try {
+    const out = execFileSync("where.exe", ["sf.cmd"], { encoding: "utf8" });
+    const first = out
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .find((s) => s && !/WindowsApps/i.test(s));
+    if (first) {
+      return { bin: first, prefix: [] };
+    }
+  } catch {
+    // fall through
+  }
+
   const localClient = path.join(process.env.LOCALAPPDATA || "", "sf", "client");
   if (fs.existsSync(localClient)) {
     const versions = fs
@@ -23,10 +61,12 @@ function findWindowsSfInvoker(): SfInvoker | null {
       .sort()
       .reverse();
     for (const ver of versions) {
-      const nodeExe = path.join(localClient, ver, "bin", "node.exe");
-      const runJs = path.join(localClient, ver, "bin", "run.js");
-      if (fs.existsSync(nodeExe) && fs.existsSync(runJs)) {
-        return { bin: nodeExe, prefix: ["--no-deprecation", runJs] };
+      const hit = tryNodeRunJs(
+        path.join(localClient, ver, "bin", "node.exe"),
+        path.join(localClient, ver, "bin", "run.js")
+      );
+      if (hit) {
+        return hit;
       }
     }
   }
@@ -37,38 +77,21 @@ function findWindowsSfInvoker(): SfInvoker | null {
     "client",
     "bin"
   );
-  const pfNode = path.join(programFiles, "node.exe");
-  const pfRun = path.join(programFiles, "run");
-  const pfRunJs = path.join(programFiles, "run.js");
-  if (fs.existsSync(pfNode) && fs.existsSync(pfRunJs)) {
-    return { bin: pfNode, prefix: ["--no-deprecation", pfRunJs] };
-  }
-  if (fs.existsSync(pfNode) && fs.existsSync(pfRun)) {
-    return { bin: pfNode, prefix: ["--no-deprecation", pfRun] };
-  }
-
-  return null;
+  return (
+    tryNodeRunJs(
+      path.join(programFiles, "node.exe"),
+      path.join(programFiles, "run.js")
+    ) ||
+    tryNodeRunJs(
+      path.join(programFiles, "node.exe"),
+      path.join(programFiles, "run")
+    )
+  );
 }
 
 function resolveSfInvoker(): SfInvoker {
   if (process.platform === "win32") {
-    const win = findWindowsSfInvoker();
-    if (win) {
-      return win;
-    }
-    try {
-      const out = execFileSync("where.exe", ["sf.cmd"], { encoding: "utf8" });
-      const first = out
-        .split(/\r?\n/)
-        .map((s) => s.trim())
-        .find(Boolean);
-      if (first) {
-        return { bin: first, prefix: [] };
-      }
-    } catch {
-      // fall through
-    }
-    return { bin: "sf.cmd", prefix: [] };
+    return findWindowsSfInvoker() || { bin: "sf.cmd", prefix: [] };
   }
 
   const unixCandidates = ["/usr/local/bin/sf", "/opt/homebrew/bin/sf"];
@@ -90,6 +113,24 @@ function resolveSfInvoker(): SfInvoker {
 
 const SF_INVOKER = resolveSfInvoker();
 
+function sfEnv(): NodeJS.ProcessEnv {
+  return {
+    ...process.env,
+    SF_LOG_LEVEL: "error",
+    // Newer CLI redacts tokens from `org display` unless this is set.
+    SF_TEMP_SHOW_SECRETS: "true",
+    SF_DISABLE_AUTOUPDATE: "true",
+  };
+}
+
+function extractJsonPayload(text: string): string {
+  const start = text.indexOf("{");
+  const end = text.lastIndexOf("}");
+  if (start >= 0 && end > start) {
+    return text.slice(start, end + 1);
+  }
+  return text.trim();
+}
 export interface OrgConnection {
   accessToken: string;
   instanceUrl: string;
@@ -135,25 +176,59 @@ function getApiVersion(): string {
   );
 }
 
-async function runSf(args: string[]): Promise<string> {
-  const { stdout, stderr } = await execFileAsync(
-    SF_INVOKER.bin,
-    [...SF_INVOKER.prefix, ...args],
-    {
-      maxBuffer: 50 * 1024 * 1024,
-      windowsHide: true,
-      env: { ...process.env, SF_LOG_LEVEL: "error" },
-    }
-  );
-  if (stderr && !stdout) {
-    throw new Error(stderr);
+/** Prefer the open workspace so local `.sf/config.json` target-org is found. */
+function resolveSfCwd(): string | undefined {
+  const folder = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+  if (folder && fs.existsSync(folder)) {
+    return folder;
   }
-  return stdout;
+  return undefined;
+}
+
+async function runSf(args: string[]): Promise<string> {
+  const opts = {
+    maxBuffer: 50 * 1024 * 1024,
+    windowsHide: true,
+    cwd: resolveSfCwd(),
+    env: sfEnv(),
+  };
+  try {
+    const { stdout, stderr } = await execFileAsync(
+      SF_INVOKER.bin,
+      [...SF_INVOKER.prefix, ...args],
+      opts
+    );
+    if (stdout?.trim()) {
+      return extractJsonPayload(stdout);
+    }
+    if (stderr?.trim()) {
+      throw new Error(stderr.trim());
+    }
+    return "";
+  } catch (err: unknown) {
+    // SF CLI often prints JSON on stdout but exits non-zero when an update
+    // warning (or similar) is written to stderr — recover the JSON.
+    const e = err as { stdout?: string | Buffer; stderr?: string | Buffer; message?: string };
+    const stdout = typeof e.stdout === "string" ? e.stdout : e.stdout?.toString("utf8") || "";
+    if (stdout.trim()) {
+      return extractJsonPayload(stdout);
+    }
+    const stderr = typeof e.stderr === "string" ? e.stderr : e.stderr?.toString("utf8") || "";
+    throw new Error(stderr.trim() || e.message || "Failed to run Salesforce CLI (sf)");
+  }
 }
 
 export function clearConnectionCache(): void {
   cached = null;
   cacheAt = 0;
+}
+
+async function displayOrgJson(alias?: string): Promise<string> {
+  const args = ["org", "display", "--json"];
+  if (alias) {
+    args.push("--target-org", alias);
+  }
+  return runSf(args);
 }
 
 export async function getConnection(
@@ -164,39 +239,72 @@ export async function getConnection(
   }
 
   const alias = getConfiguredAlias();
-  const args = ["org", "display", "--json"];
-  if (alias) {
-    args.push("--target-org", alias);
+  let raw: string | undefined;
+  let lastError: unknown;
+
+  try {
+    raw = await displayOrgJson(alias || undefined);
+  } catch (err: unknown) {
+    lastError = err;
   }
 
-  let raw: string;
-  try {
-    raw = await runSf(args);
-  } catch (err: unknown) {
+  let parsed: SfOrgDisplayResult | undefined;
+  if (raw) {
+    try {
+      parsed = JSON.parse(raw) as SfOrgDisplayResult;
+    } catch {
+      lastError = new Error("Could not parse sf org display output.");
+      parsed = undefined;
+    }
+  }
+
+  let token = parsed?.result?.accessToken?.trim() || "";
+  let tokenUsable =
+    token.length > 0 && !/^\[?REDACTED\]?/i.test(token) && !/show-access-token/i.test(token);
+
+  // No usable token (missing default target-org, redacted CLI output, bad alias)
+  // → fall back to any authenticated org from `sf org list`.
+  if (!parsed || parsed.status !== 0 || !tokenUsable) {
+    try {
+      const orgs = await listOrgs();
+      const pick =
+        (alias && orgs.find((o) => o.alias === alias || o.username === alias)) ||
+        orgs.find((o) => o.isDefault) ||
+        orgs[0];
+      if (pick) {
+        raw = await displayOrgJson(pick.alias);
+        parsed = JSON.parse(raw) as SfOrgDisplayResult;
+        token = parsed.result?.accessToken?.trim() || "";
+        tokenUsable =
+          token.length > 0 &&
+          !/^\[?REDACTED\]?/i.test(token) &&
+          !/show-access-token/i.test(token);
+      } else if (!lastError) {
+        lastError = new Error(
+          "No authenticated org found. Run: sf org login web"
+        );
+      }
+    } catch (err: unknown) {
+      lastError = err;
+    }
+  }
+
+  if (!parsed || parsed.status !== 0 || !tokenUsable) {
     const message =
-      err instanceof Error ? err.message : "Failed to run Salesforce CLI (sf)";
+      parsed?.message ||
+      (parsed?.result && !tokenUsable
+        ? "Salesforce CLI hid the access token (update Inspector or set SF_TEMP_SHOW_SECRETS). Or run: sf org login web"
+        : undefined) ||
+      (lastError instanceof Error ? lastError.message : undefined) ||
+      "No authenticated org found. Run: sf org login web";
     throw new Error(
       `${message}\n\nEnsure Salesforce CLI is installed and an org is authenticated (sf org login web).`
     );
   }
 
-  let parsed: SfOrgDisplayResult;
-  try {
-    parsed = JSON.parse(raw) as SfOrgDisplayResult;
-  } catch {
-    throw new Error("Could not parse sf org display output.");
-  }
-
-  if (parsed.status !== 0 || !parsed.result?.accessToken) {
-    throw new Error(
-      parsed.message ||
-        "No authenticated org found. Run: sf org login web"
-    );
-  }
-
-  const r = parsed.result;
+  const r = parsed.result!;
   cached = {
-    accessToken: r.accessToken,
+    accessToken: token,
     instanceUrl: r.instanceUrl.replace(/\/$/, ""),
     username: r.username,
     orgId: r.id,
@@ -215,6 +323,12 @@ export async function listOrgs(): Promise<
     const raw = await runSf(["org", "list", "--json"]);
     const parsed = JSON.parse(raw) as {
       result?: {
+        other?: Array<{
+          alias?: string;
+          username: string;
+          isDefaultUsername?: boolean;
+          isSandbox?: boolean;
+        }>;
         nonScratchOrgs?: Array<{
           alias?: string;
           username: string;
@@ -227,11 +341,19 @@ export async function listOrgs(): Promise<
           isDefaultUsername?: boolean;
           isSandbox?: boolean;
         }>;
+        scratchOrgs?: Array<{
+          alias?: string;
+          username: string;
+          isDefaultUsername?: boolean;
+          isSandbox?: boolean;
+        }>;
       };
     };
     const orgs = [
+      ...(parsed.result?.other || []),
       ...(parsed.result?.nonScratchOrgs || []),
       ...(parsed.result?.sandboxes || []),
+      ...(parsed.result?.scratchOrgs || []),
     ];
     const seen = new Set<string>();
     const out: Array<{

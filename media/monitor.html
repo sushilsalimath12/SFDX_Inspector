@@ -22,6 +22,25 @@
     </div>
 
     <div class="topbar-right">
+      <div class="ide-switch" id="ideSwitch" hidden title="Switch back to Inspector tools">
+        <label class="ide-switch-lbl">Tools</label>
+        <select id="ideToolSelect">
+          <option value="">Heat Map (current)</option>
+          <option value="home">Inspector Home</option>
+          <option value="export">Data Export</option>
+          <option value="import">Data Import</option>
+          <option value="showAll">Show All Data</option>
+          <option value="objects">Objects</option>
+          <option value="users">Users</option>
+          <option value="rest">REST Explorer</option>
+          <option value="org">Org &amp; Limits</option>
+        </select>
+      </div>
+      <div class="zoom-controls" title="Zoom in / out — shrink the board to fit more on screen">
+        <button type="button" class="zoom-btn" id="zoomOut" aria-label="Zoom out">−</button>
+        <span class="zoom-level" id="zoomLevel">85%</span>
+        <button type="button" class="zoom-btn" id="zoomIn" aria-label="Zoom in">+</button>
+      </div>
       <div class="org-picker" title="Choose a connected Salesforce CLI org">
         <span class="org-picker-ico">⛁</span>
         <select id="orgSelect">
@@ -35,6 +54,9 @@
       <div class="clock" id="clock">--:--:--</div>
     </div>
   </header>
+
+  <div class="app-shell" id="appShell">
+  <div class="app-shell-inner">
 
   <div class="alert-banner" id="alertBanner" hidden>
     <span class="alert-ico">⚠</span>
@@ -56,6 +78,20 @@
     <div class="flex-meter-val" id="flexMeterVal">0 holding</div>
   </section>
 
+  <section class="summary-panel" id="summaryPanel" aria-label="Org summary metrics">
+    <div class="summary-panel-head">
+      <button
+        type="button"
+        class="summary-collapse-btn"
+        id="btnCollapseSummary"
+        aria-expanded="true"
+        aria-controls="summaryPanelBody"
+        title="Collapse summary metrics"
+      >▼</button>
+      <span class="summary-panel-title">Org summary</span>
+      <span class="summary-panel-hint" id="summaryCollapsedHint" hidden>Metrics hidden · click to expand</span>
+    </div>
+    <div class="summary-panel-body" id="summaryPanelBody">
   <section class="exec-strip" id="execStrip" aria-label="Executive summary">
     <div class="exec-mode" id="execMode" title="Data source honesty">SIMULATION</div>
     <div class="exec-health">
@@ -86,6 +122,8 @@
     <div class="kpi" data-k="rate"><div class="kpi-val" id="kRate">100%</div><div class="kpi-lbl">Success rate</div></div>
     <div class="kpi" data-k="callouts" title="External callouts running now, plus any observed in the last 60s"><div class="kpi-val" id="kCallouts">0</div><div class="kpi-lbl">Callouts (60s)</div></div>
     <div class="kpi" data-k="tpm"><div class="kpi-val" id="kTpm">0</div><div class="kpi-lbl">Executions / min</div></div>
+  </section>
+    </div>
   </section>
 
   <main class="stage">
@@ -165,6 +203,8 @@
     </div>
   </section>
 
+  </div><!-- /.app-shell-inner -->
+  </div><!-- /.app-shell -->
   <script src="/monitor.js"></script>
 </body>
 </html>

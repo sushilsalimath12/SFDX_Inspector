@@ -19,6 +19,7 @@ type ServerMods = {
     payload: unknown
   ) => Promise<{ data?: unknown; error?: string }>;
   setTargetOrg?: (alias: string) => void;
+  setSfCwd?: (dir: string) => void;
 };
 
 let server: http.Server | null = null;
@@ -46,6 +47,7 @@ function loadMods(root: string): ServerMods {
     refreshMonitorLane: monitor.refreshMonitorLane,
     handleMessage: localApi.handleMessage,
     setTargetOrg: localApi.setTargetOrg,
+    setSfCwd: localApi.setSfCwd,
   };
 }
 
@@ -101,6 +103,8 @@ export async function ensureMonitorHost(
       .getConfiguration("sushilSfInspector")
       .get<string>("targetOrg") || "";
   if (mods.setTargetOrg) mods.setTargetOrg(alias);
+  const folder = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+  if (folder && mods.setSfCwd) mods.setSfCwd(folder);
 
   server = http.createServer(async (req, res) => {
     try {
@@ -227,4 +231,15 @@ export function getMonitorHostBase(): string | null {
 
 export function getExtensionRoot(): string {
   return extensionRoot;
+}
+
+/** Keep the heat-map host CLI target in sync with the extension setting. */
+export function syncMonitorTargetOrg(alias: string): void {
+  if (!extensionRoot) return;
+  try {
+    const mods = loadMods(extensionRoot);
+    if (mods.setTargetOrg) mods.setTargetOrg(alias || "");
+  } catch {
+    /* host not ready */
+  }
 }

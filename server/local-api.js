@@ -14,7 +14,42 @@ let targetOrg = process.env.SF_TARGET_ORG || "";
 const API_VERSION = process.env.SF_API_VERSION || "62.0";
 const QUERY_LIMIT = Number(process.env.SF_QUERY_LIMIT || 2000);
 
-function resolveSfInvoker() {
+function tryNodeRunJs(nodeExe, runJs) {
+  if (fs.existsSync(nodeExe) && fs.existsSync(runJs)) {
+    return { bin: nodeExe, prefix: ["--no-deprecation", runJs] };
+  }
+  return null;
+}
+
+/** Prefer npm-global / PATH sf over stale Program Files installs (parity with Inspector). */
+function findWindowsSfInvoker() {
+  const { execFileSync } = require("child_process");
+  const npmSfRun = path.join(
+    process.env.APPDATA || "",
+    "npm",
+    "node_modules",
+    "@salesforce",
+    "cli",
+    "bin",
+    "run.js"
+  );
+  const npmNode =
+    process.env.NODE_EXE ||
+    path.join(process.env.ProgramFiles || "C:\\Program Files", "nodejs", "node.exe");
+  const fromNpm = tryNodeRunJs(npmNode, npmSfRun);
+  if (fromNpm) return fromNpm;
+
+  try {
+    const out = execFileSync("where.exe", ["sf.cmd"], { encoding: "utf8" });
+    const first = out
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .find((s) => s && !/WindowsApps/i.test(s));
+    if (first) return { bin: first, prefix: [] };
+  } catch {
+    /* fall through */
+  }
+
   const localClient = path.join(process.env.LOCALAPPDATA || "", "sf", "client");
   if (fs.existsSync(localClient)) {
     const versions = fs
@@ -24,36 +59,111 @@ function resolveSfInvoker() {
       .sort()
       .reverse();
     for (const ver of versions) {
-      const nodeExe = path.join(localClient, ver, "bin", "node.exe");
-      const runJs = path.join(localClient, ver, "bin", "run.js");
-      if (fs.existsSync(nodeExe) && fs.existsSync(runJs)) {
-        return { bin: nodeExe, prefix: ["--no-deprecation", runJs] };
-      }
+      const hit = tryNodeRunJs(
+        path.join(localClient, ver, "bin", "node.exe"),
+        path.join(localClient, ver, "bin", "run.js")
+      );
+      if (hit) return hit;
     }
   }
-  return {
-    bin: process.platform === "win32" ? "sf.cmd" : "sf",
-    prefix: [],
-  };
+
+  const programFiles = path.join(
+    process.env["ProgramFiles"] || "C:\\Program Files",
+    "sf",
+    "client",
+    "bin"
+  );
+  return (
+    tryNodeRunJs(path.join(programFiles, "node.exe"), path.join(programFiles, "run.js")) ||
+    tryNodeRunJs(path.join(programFiles, "node.exe"), path.join(programFiles, "run"))
+  );
+}
+
+function resolveSfInvoker() {
+  if (process.platform === "win32") {
+    return findWindowsSfInvoker() || { bin: "sf.cmd", prefix: [] };
+  }
+  for (const c of ["/usr/local/bin/sf", "/opt/homebrew/bin/sf"]) {
+    if (fs.existsSync(c)) return { bin: c, prefix: [] };
+  }
+  try {
+    const { execFileSync } = require("child_process");
+    const out = execFileSync("which", ["sf"], { encoding: "utf8" }).trim();
+    if (out) return { bin: out, prefix: [] };
+  } catch {
+    /* fall through */
+  }
+  return { bin: "sf", prefix: [] };
 }
 
 const SF = resolveSfInvoker();
 
-async function runSf(args) {
-  try {
-    const { stdout, stderr } = await execFileAsync(SF.bin, [...SF.prefix, ...args], {
+function sfEnv() {
+  return {
+    ...process.env,
+    SF_LOG_LEVEL: "error",
+    // Newer CLI redacts tokens from `org display` unless this is set.
+    SF_TEMP_SHOW_SECRETS: "true",
+    SF_DISABLE_AUTOUPDATE: "true",
+  };
+}
+
+function extractJsonPayload(text) {
+  const start = text.indexOf("{");
+  const end = text.lastIndexOf("}");
+  if (start >= 0 && end > start) return text.slice(start, end + 1);
+  return String(text || "").trim();
+}
+
+function tokenUsable(token) {
+  const t = String(token || "").trim();
+  return t.length > 0 && !/^\[?REDACTED\]?/i.test(t) && !/show-access-token/i.test(t);
+}
+
+/** Workspace folder so local `.sf/config.json` target-org is found (set by IDE host). */
+let sfCwd = process.env.SF_WORKDIR || undefined;
+function setSfCwd(dir) {
+  if (dir && fs.existsSync(dir)) sfCwd = dir;
+}
+
+// Serialize all CLI invocations. Parallel `sf` calls race on the auth token
+// file and commonly hang or fail on first Live open inside the IDE host.
+let sfQueue = Promise.resolve();
+
+async function runSf(args, timeoutMs = 45000) {
+  const run = async () => {
+    const opts = {
       maxBuffer: 50 * 1024 * 1024,
       windowsHide: true,
-      env: { ...process.env, SF_LOG_LEVEL: "error" },
-    });
-    if (stderr && !stdout) throw new Error(stderr);
-    return stdout;
-  } catch (err) {
-    // `sf --json` returns exit code 1 on errors but still writes the structured
-    // error to stdout. Surface that so callers can show a clean message.
-    if (err && typeof err.stdout === "string" && err.stdout.trim()) return err.stdout;
-    throw err;
-  }
+      timeout: timeoutMs,
+      env: sfEnv(),
+      cwd: sfCwd && fs.existsSync(sfCwd) ? sfCwd : undefined,
+    };
+    try {
+      const { stdout, stderr } = await execFileAsync(SF.bin, [...SF.prefix, ...args], opts);
+      if (stdout && String(stdout).trim()) return extractJsonPayload(stdout);
+      if (stderr && !stdout) throw new Error(String(stderr).trim());
+      return "";
+    } catch (err) {
+      // `sf --json` often exits non-zero (update warnings) but still writes JSON.
+      if (err && typeof err.stdout === "string" && err.stdout.trim()) {
+        return extractJsonPayload(err.stdout);
+      }
+      if (err && (err.killed || err.signal === "SIGTERM")) {
+        throw new Error(
+          `Salesforce CLI timed out after ${Math.round(timeoutMs / 1000)}s. Is \`sf\` installed and responsive?`
+        );
+      }
+      const stderr = err && typeof err.stderr === "string" ? err.stderr.trim() : "";
+      throw new Error(stderr || err.message || "Failed to run Salesforce CLI (sf)");
+    }
+  };
+  const next = sfQueue.then(run, run);
+  sfQueue = next.then(
+    () => undefined,
+    () => undefined
+  );
+  return next;
 }
 
 function setTargetOrg(alias) {
@@ -74,13 +184,30 @@ async function getConnection(force = false) {
   connPromise = (async () => {
     const args = ["org", "display", "--json"];
     if (targetOrg) args.push("--target-org", targetOrg);
-    const parsed = JSON.parse(await runSf(args));
-    if (parsed.status !== 0 || !parsed.result?.accessToken) {
-      throw new Error(parsed.message || "No authenticated org. Run: sf org login web");
+    // Live Heat Map first paint depends on this — allow slow first CLI cold-start.
+    let parsed = JSON.parse(await runSf(args, 60000));
+    let token = parsed.result?.accessToken?.trim() || "";
+    if (parsed.status !== 0 || !tokenUsable(token)) {
+      // No usable token for this cwd/alias — try default/first org from list.
+      if (!targetOrg) {
+        const orgs = await listOrgs(true);
+        const pick = orgs.find((o) => o.isDefault) || orgs[0];
+        if (pick) {
+          const retryArgs = ["org", "display", "--json", "--target-org", pick.alias];
+          parsed = JSON.parse(await runSf(retryArgs, 60000));
+          token = parsed.result?.accessToken?.trim() || "";
+        }
+      }
+    }
+    if (parsed.status !== 0 || !tokenUsable(token)) {
+      throw new Error(
+        parsed.message ||
+          "No authenticated org (or token redacted). Run: sf org login web"
+      );
     }
     const r = parsed.result;
     cached = {
-      accessToken: r.accessToken,
+      accessToken: token,
       instanceUrl: r.instanceUrl.replace(/\/$/, ""),
       username: r.username,
       orgId: r.id,
@@ -103,10 +230,12 @@ let orgsCacheAt = 0;
 async function listOrgs(force = false) {
   if (!force && orgsCache && Date.now() - orgsCacheAt < 60 * 1000) return orgsCache;
   try {
-    const parsed = JSON.parse(await runSf(["org", "list", "--json"]));
+    const parsed = JSON.parse(await runSf(["org", "list", "--json"], 35000));
     const orgs = [
+      ...(parsed.result?.other || []),
       ...(parsed.result?.nonScratchOrgs || []),
       ...(parsed.result?.sandboxes || []),
+      ...(parsed.result?.scratchOrgs || []),
     ];
     const seen = new Set();
     const out = [];
@@ -413,15 +542,6 @@ async function getOrgLimits() {
   return body;
 }
 
-async function searchUsers(term) {
-  const t = (term || "").replace(/'/g, "\\'");
-  const soql = t
-    ? `SELECT Id, Name, Username, Email, IsActive, Profile.Name, UserRole.Name FROM User WHERE Name LIKE '%${t}%' OR Username LIKE '%${t}%' OR Email LIKE '%${t}%' ORDER BY Name LIMIT 100`
-    : `SELECT Id, Name, Username, Email, IsActive, Profile.Name, UserRole.Name FROM User WHERE IsActive = true ORDER BY LastLoginDate DESC NULLS LAST LIMIT 50`;
-  const result = await runSoql(soql);
-  return result.records;
-}
-
 async function getOrgInfo() {
   const c = await getConnection();
   const limits = await getOrgLimits().catch(() => ({}));
@@ -434,6 +554,15 @@ async function getOrgInfo() {
     isSandbox: c.isSandbox,
     limits,
   };
+}
+
+async function searchUsers(term) {
+  const t = String(term || "").replace(/'/g, "\\'");
+  const soql = t
+    ? `SELECT Id, Name, Username, Email, IsActive, Profile.Name, UserRole.Name FROM User WHERE Name LIKE '%${t}%' OR Username LIKE '%${t}%' OR Email LIKE '%${t}%' ORDER BY Name LIMIT 100`
+    : `SELECT Id, Name, Username, Email, IsActive, Profile.Name, UserRole.Name FROM User WHERE IsActive = true ORDER BY LastLoginDate DESC NULLS LAST LIMIT 50`;
+  const result = await runSoql(soql);
+  return result.records || [];
 }
 
 function recordsToCsv(columns, records) {
@@ -450,6 +579,10 @@ function recordsToCsv(columns, records) {
 
 async function handleMessage(type, payload) {
   switch (type) {
+    case "listOrgs": {
+      // Lightweight: org dropdown only — avoids racing Live `sf org display`.
+      return { data: { orgs: await listOrgs(!!payload?.force) } };
+    }
     case "ready": {
       let org = null;
       let error;
@@ -550,6 +683,7 @@ async function handleMessage(type, payload) {
 module.exports = {
   handleMessage,
   setTargetOrg,
+  setSfCwd,
   getConnection,
   runSoql,
   sfFetch,

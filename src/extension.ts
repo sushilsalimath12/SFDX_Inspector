@@ -3,12 +3,13 @@ import {
   InspectorPanel,
   InspectorSidebarProvider,
   InspectorTab,
+  setExtensionRootPath,
 } from "./inspectorPanel";
-import { MonitorPanel } from "./monitorPanel";
 import { clearConnectionCache } from "./connection";
 import { stopMonitorHost } from "./monitorHost";
 
 export function activate(context: vscode.ExtensionContext): void {
+  setExtensionRootPath(context.extensionUri.fsPath);
   const sidebar = new InspectorSidebarProvider(context.extensionUri);
   context.subscriptions.push(
     vscode.window.registerWebviewViewProvider(
@@ -17,12 +18,12 @@ export function activate(context: vscode.ExtensionContext): void {
     )
   );
 
-  const open = (tab: InspectorTab = "home") => {
+  const open = (tab: InspectorTab = "export") => {
     InspectorPanel.show(context.extensionUri, tab);
   };
 
   context.subscriptions.push(
-    vscode.commands.registerCommand("sushilSfInspector.open", () => open("home")),
+    vscode.commands.registerCommand("sushilSfInspector.open", () => open("export")),
     vscode.commands.registerCommand("sushilSfInspector.dataExport", () =>
       open("export")
     ),
@@ -35,17 +36,9 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand("sushilSfInspector.restExplorer", () =>
       open("rest")
     ),
-    vscode.commands.registerCommand("sushilSfInspector.openHeatMap", async () => {
-      try {
-        await MonitorPanel.show(context.extensionUri);
-      } catch (e) {
-        void vscode.window.showErrorMessage(
-          `Org Live Heat Map failed to start: ${
-            e instanceof Error ? e.message : String(e)
-          }`
-        );
-      }
-    }),
+    vscode.commands.registerCommand("sushilSfInspector.openHeatMap", () =>
+      open("heatmap")
+    ),
     vscode.commands.registerCommand("sushilSfInspector.refreshOrg", () => {
       clearConnectionCache();
       vscode.window.showInformationMessage(

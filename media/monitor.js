@@ -43,6 +43,12 @@
   const TREND_MAX = 120;          // legacy throughput samples (kept for pressure calc helpers)
   const LANE_TREND_MAX = 60;      // per-lane spark · last ~60s
   const REL_TREND_MAX = 300;      // reliability buckets · 1/s → ~5 min
+  const ZOOM_MIN = 75;
+  const ZOOM_MAX = 125;
+  const ZOOM_STEP = 5;
+  const ZOOM_DEFAULT = 100;       // 100% keeps lane text sharp in the IDE webview
+  const ZOOM_KEY = "sushilSfInspector.monitorZoom";
+  const SUMMARY_COLLAPSED_KEY = "sushilSfInspector.summaryCollapsed";
   const FEED_STATUS_LABEL = {
     success: "PASSED",
     failed: "FAILED",
@@ -51,16 +57,44 @@
   };
 
   /** When hosted in the IDE webview, point API calls at the local heat-map host. */
-  const API_BASE = (typeof window !== "undefined" && window.__MONITOR_API_BASE__) || "";
+  const BOOT = (typeof window !== "undefined" && window.__MONITOR_BOOT__) || {};
+  const params =
+    typeof location !== "undefined"
+      ? new URLSearchParams(location.search || "")
+      : null;
+  const EMBED = !!(params && params.get("embed") === "1");
+  const API_BASE =
+    (typeof window !== "undefined" && (window.__MONITOR_API_BASE__ || BOOT.apiBase)) ||
+    "";
   const apiUrl = (path) => (API_BASE ? API_BASE.replace(/\/$/, "") + path : path);
+  const IN_IDE = !!BOOT.inIde;
+  const vscodeApi =
+    IN_IDE && typeof acquireVsCodeApi === "function" ? acquireVsCodeApi() : null;
+
+  function notifyParent(message, level = "info") {
+    try {
+      if (EMBED && window.parent && window.parent !== window) {
+        window.parent.postMessage(
+          { source: "sushil-heatmap", message, level },
+          "*"
+        );
+      }
+    } catch {
+      /* ignore */
+    }
+  }
 
   const el = (id) => document.getElementById(id);
   const state = {
     mode: "sim",
-    org: "",          // selected CLI org alias ("" = default org)
+    org:
+      (params && params.get("org")) ||
+      (typeof window !== "undefined" && window.__MONITOR_BOOT__?.preferredOrg) ||
+      "",
     paused: false,
     sound: false,
     autoRoll: false,  // off by default — screen stays static unless toggled on
+    zoom: 100,
     es: null,
     components: new Map(),        // key -> component
     lanes: new Map(),             // category -> { root, cellsEl, statEls }
@@ -1299,17 +1333,38 @@
   }
 
   /* ---------- connection ---------- */
+  let connectWatchdog = null;
   function connect(mode) {
     disconnect();
     state.mode = mode;
     resetView();
+    // Show core + extended lane rows immediately so Refresh never looks "empty".
+    ensureAllLanes();
+    scrollBoardToCore();
     setDot("warn");
-    el("orgLabel").textContent = "connecting…";
+    el("orgLabel").textContent = mode === "live" ? "Connecting to org (CLI)…" : "Starting simulation…";
+    const banner = el("alertBanner");
+    if (banner) banner.hidden = true;
+    state.lastFailTs = 0;
 
     let streamUrl = apiUrl(`/api/monitor/stream?mode=${mode}`);
     if (mode === "live" && state.org) streamUrl += `&org=${encodeURIComponent(state.org)}`;
     const es = new EventSource(streamUrl);
     state.es = es;
+
+    if (connectWatchdog) clearTimeout(connectWatchdog);
+    connectWatchdog = setTimeout(() => {
+      if (!state.es) return;
+      const label = el("orgLabel")?.textContent || "";
+      if (/connecting|CLI/i.test(label)) {
+        el("orgLabel").textContent = "Still connecting… CLI can take 30–60s on first Live open";
+        showPlaceholder("Waiting on Salesforce CLI (sf org display). Simulation works offline if Live is slow.");
+      }
+    }, 12000);
+
+    es.onopen = () => {
+      if (mode === "sim") setDot("warn");
+    };
     es.onmessage = (e) => {
       let msg; try { msg = JSON.parse(e.data); } catch { return; }
       // Always process refresh ACKs so spinners clear even while paused.
@@ -1321,30 +1376,52 @@
       if (msg.type === "event") onEvent(msg);
       else if (msg.type === "kpi") onKpi(msg);
       else if (msg.type === "hello") {
+        if (connectWatchdog) { clearTimeout(connectWatchdog); connectWatchdog = null; }
         el("orgLabel").textContent = msg.org?.label || (mode === "sim" ? "Simulation" : "Live Org");
         setDot(mode === "live" ? "live" : "sim");
+        clearPlaceholder();
         if (msg.coverage) onCoverage({ coverage: msg.coverage });
         ensureAllLanes();
+        scrollBoardToCore();
         updateExecStrip();
+        notifyParent(
+          mode === "live"
+            ? `Live stream · ${msg.org?.label || state.org || "org"}`
+            : "Simulation stream running",
+          "ok"
+        );
       } else if (msg.type === "coverage") {
         onCoverage(msg);
       } else if (msg.type === "status") {
         el("orgLabel").textContent = msg.message || "connecting…";
         showPlaceholder(msg.message || "Connecting…");
+        notifyParent(msg.message || "Connecting…", "info");
       } else if (msg.type === "error" || msg.type === "warn") {
         pushSystemFeed(msg.message, msg.type === "error" ? "failed" : "queued");
+        notifyParent(msg.message, msg.type === "error" ? "error" : "info");
         if (msg.type === "error") {
           el("orgLabel").textContent = "⚠ " + msg.message;
           showPlaceholder("⚠ " + msg.message);
         }
       } else if (msg.type === "fatal") {
         setDot("dead");
+        notifyParent("Heat Map stream closed", "error");
+        if (connectWatchdog) { clearTimeout(connectWatchdog); connectWatchdog = null; }
       }
     };
-    es.onerror = () => setDot("dead");
+    es.onerror = () => {
+      setDot("dead");
+      const label = el("orgLabel");
+      if (label && /connecting|CLI|simulation/i.test(label.textContent || "")) {
+        label.textContent = "Stream interrupted — click Refresh or switch Simulation ↔ Live";
+      }
+    };
   }
 
-  function disconnect() { if (state.es) { state.es.close(); state.es = null; } }
+  function disconnect() {
+    if (connectWatchdog) { clearTimeout(connectWatchdog); connectWatchdog = null; }
+    if (state.es) { state.es.close(); state.es = null; }
+  }
 
   function resetView() {
     state.components.clear();
@@ -1399,6 +1476,8 @@
   }
 
   function showPlaceholder(text) {
+    // Never cover Future/Queueable/etc once lanes exist (status msgs used to prepend a spinner).
+    if (state.lanes.size > 0) return;
     const board = el("lanes");
     if (!board) return;
     board.querySelectorAll(".board-empty").forEach((n) => n.remove());
@@ -1411,6 +1490,13 @@
     const board = el("lanes");
     if (!board) return;
     board.querySelectorAll(".board-empty").forEach((n) => n.remove());
+  }
+
+  function scrollBoardToCore() {
+    const board = el("lanes");
+    if (board) board.scrollTop = 0;
+    const shell = el("appShell");
+    if (shell) shell.scrollTop = 0;
   }
 
   function pushSystemFeed(text, cls) {
@@ -1447,15 +1533,21 @@
   async function loadOrgs() {
     const picker = document.querySelector(".org-picker");
     picker.classList.add("loading");
+    const ac = typeof AbortController !== "undefined" ? new AbortController() : null;
+    const timer = setTimeout(() => ac?.abort(), 20000);
     try {
       const res = await fetch(apiUrl("/api/message"), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ type: "ready", requestId: "monitor-orgs" }),
+        body: JSON.stringify({ type: "listOrgs", requestId: "monitor-orgs" }),
+        signal: ac?.signal,
       });
       const json = await res.json();
       const orgs = json?.data?.orgs || [];
-      const current = json?.data?.org?.alias || json?.data?.org?.username || "";
+      const current =
+        orgs.find((o) => o.isDefault)?.alias ||
+        orgs.find((o) => o.isDefault)?.username ||
+        "";
       const sel = el("orgSelect");
       const prev = state.org;
       sel.innerHTML = `<option value="">Default org${current ? ` (${current})` : ""}</option>`;
@@ -1468,17 +1560,143 @@
         sel.appendChild(opt);
       }
       // Keep the user's current selection if that org is still authenticated.
-      sel.value = stillExists ? prev : "";
+      if (stillExists) sel.value = prev;
+      else if (prev && ![...sel.options].some((o) => o.value === prev)) {
+        const opt = document.createElement("option");
+        opt.value = prev;
+        opt.textContent = `${prev} (from settings)`;
+        sel.appendChild(opt);
+        sel.value = prev;
+      } else {
+        sel.value = "";
+        if (!state.org && current) {
+          /* keep empty = CLI default */
+        }
+      }
       state.org = sel.value;
     } catch {
-      /* orgs unavailable (CLI not present) — keep default option */
+      /* orgs unavailable (CLI slow/missing) — keep preferred/default option */
+      pushSystemFeed("Org list slow or unavailable — you can still use Simulation or pick an alias manually", "queued");
     } finally {
+      clearTimeout(timer);
       picker.classList.remove("loading");
     }
   }
 
   /* ---------- wire UI ---------- */
+  function loadZoom() {
+    try {
+      const saved = localStorage.getItem(ZOOM_KEY);
+      const n = saved ? parseInt(saved, 10) : ZOOM_DEFAULT;
+      if (!Number.isFinite(n)) return ZOOM_DEFAULT;
+      // Old builds allowed ~50–70% zoom which made lane text unreadable in IDE.
+      if (n < ZOOM_MIN) return ZOOM_DEFAULT;
+      return Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, n));
+    } catch {
+      return ZOOM_DEFAULT;
+    }
+  }
+
+  function applyZoom() {
+    const z = state.zoom || ZOOM_DEFAULT;
+    const shell = el("appShell") || document.body;
+    // CSS zoom (not transform:scale) — readable text in Electron/Cursor webviews.
+    if (shell && shell.id === "appShell") {
+      shell.style.setProperty("--monitor-zoom", String(z / 100));
+      shell.style.zoom = ""; // rely on CSS var
+    } else {
+      document.body.style.zoom = String(z / 100);
+    }
+    try { localStorage.setItem(ZOOM_KEY, String(z)); } catch { /* ignore */ }
+    const label = el("zoomLevel");
+    const out = el("zoomOut");
+    const inn = el("zoomIn");
+    if (label) label.textContent = `${z}%`;
+    if (out) out.disabled = z <= ZOOM_MIN;
+    if (inn) inn.disabled = z >= ZOOM_MAX;
+    requestAnimationFrame(() => {
+      drawReliability();
+      drawPressure(state.pressureTrend[state.pressureTrend.length - 1] || 0);
+      state.lanes.forEach((lane, cat) => {
+        drawLaneSpark(lane, state.laneTrend[cat] || []);
+      });
+    });
+  }
+
+  function setZoom(next) {
+    state.zoom = Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, next));
+    applyZoom();
+  }
+
+  function loadSummaryCollapsed() {
+    try {
+      return localStorage.getItem(SUMMARY_COLLAPSED_KEY) === "1";
+    } catch {
+      return false;
+    }
+  }
+
+  function applySummaryCollapsed(collapsed) {
+    const panel = el("summaryPanel");
+    const btn = el("btnCollapseSummary");
+    const hint = el("summaryCollapsedHint");
+    if (!panel || !btn) return;
+    panel.classList.toggle("collapsed", !!collapsed);
+    btn.textContent = collapsed ? "▶" : "▼";
+    btn.setAttribute("aria-expanded", collapsed ? "false" : "true");
+    btn.title = collapsed ? "Expand summary metrics" : "Collapse summary metrics";
+    if (hint) hint.hidden = !collapsed;
+  }
+
+  function setSummaryCollapsed(next) {
+    const collapsed = !!next;
+    try {
+      localStorage.setItem(SUMMARY_COLLAPSED_KEY, collapsed ? "1" : "0");
+    } catch {
+      /* ignore */
+    }
+    applySummaryCollapsed(collapsed);
+  }
+
+  function initSummaryCollapse() {
+    applySummaryCollapsed(loadSummaryCollapsed());
+    const btn = el("btnCollapseSummary");
+    const hint = el("summaryCollapsedHint");
+    if (btn) {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        setSummaryCollapsed(!el("summaryPanel")?.classList.contains("collapsed"));
+      });
+    }
+    if (hint) {
+      hint.addEventListener("click", () => setSummaryCollapsed(false));
+    }
+  }
+
   function initUI() {
+    state.zoom = loadZoom();
+    applyZoom();
+    el("zoomOut")?.addEventListener("click", () => setZoom(state.zoom - ZOOM_STEP));
+    el("zoomIn")?.addEventListener("click", () => setZoom(state.zoom + ZOOM_STEP));
+    initSummaryCollapse();
+    // Ctrl/Cmd + / - and Ctrl/Cmd + 0 reset
+    window.addEventListener("keydown", (e) => {
+      if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+      if (e.key === "=" || e.key === "+") { e.preventDefault(); setZoom(state.zoom + ZOOM_STEP); }
+      else if (e.key === "-") { e.preventDefault(); setZoom(state.zoom - ZOOM_STEP); }
+      else if (e.key === "0") { e.preventDefault(); setZoom(ZOOM_DEFAULT); }
+    });
+    const ideSwitch = el("ideSwitch");
+    const ideSelect = el("ideToolSelect");
+    if (IN_IDE && ideSwitch && ideSelect && vscodeApi) {
+      ideSwitch.hidden = false;
+      ideSelect.addEventListener("change", () => {
+        const tab = ideSelect.value;
+        if (!tab) return;
+        vscodeApi.postMessage({ type: "openInspector", tab });
+        ideSelect.value = "";
+      });
+    }
     el("btnSim").addEventListener("click", () => switchMode("sim"));
     el("btnLive").addEventListener("click", () => switchMode("live"));
     el("orgSelect").addEventListener("change", (e) => {
@@ -1534,10 +1752,10 @@
       state.paused = false;
       el("btnPause").classList.remove("on");
       el("btnPause").textContent = "⏸ Pause";
-      showPlaceholder("Refreshing orgs…");
+      // Reconnect immediately — don't block on slow org list.
+      connect(state.mode);
       try {
-        await loadOrgs();          // reload the connected-org list (awaits the CLI)
-        connect(state.mode);       // reset view + reconnect fresh (re-baselines)
+        await loadOrgs();
       } finally {
         btn.classList.remove("spinning");
         btn.disabled = false;
@@ -1560,6 +1778,7 @@
     if (mode === state.mode && state.es) return;
     el("btnSim").classList.toggle("active", mode === "sim");
     el("btnLive").classList.toggle("active", mode === "live");
+    notifyParent(mode === "live" ? "Switching to Live Org…" : "Switching to Simulation…");
     connect(mode);
   }
 

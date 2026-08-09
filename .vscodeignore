@@ -11,9 +11,10 @@ tsconfig.json
 .DS_Store
 *.vsix
 test-results.json
+test-results-heatmap.json
+test-results*.json
 media/icon-128.png
 media/icon-256.png
-<<<<<<< HEAD
 .sfdx/**
 **/.sfdx/**
 .sf/**
@@ -28,5 +29,3 @@ agent-transcripts/**
 !CHANGELOG.md
 !LICENSE
 !LICENSE.md
-=======
->>>>>>> bf81db3f05ead67e8cbbb1a9944fab9d4ffd1745

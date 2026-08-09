@@ -28,12 +28,15 @@ function openSse(res) {
     "Access-Control-Allow-Origin": "*",
     "X-Accel-Buffering": "no",
   });
+  if (typeof res.flushHeaders === "function") res.flushHeaders();
   res.write(": connected\n\n");
+  if (typeof res.flush === "function") res.flush();
 }
 
 function sseSend(res, obj) {
   try {
     res.write(`data: ${JSON.stringify(obj)}\n\n`);
+    if (typeof res.flush === "function") res.flush();
   } catch {
     /* client gone */
   }
@@ -437,6 +440,8 @@ async function startLive(res, orgAlias) {
     type: "status",
     message: `Connecting to ${orgAlias ? orgAlias : "default org"}…`,
   });
+  // Yield so the status frame is flushed to the IDE webview before CLI work.
+  await new Promise((r) => setImmediate(r));
 
   let org;
   try {

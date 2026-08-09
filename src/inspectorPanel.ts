@@ -6,7 +6,6 @@ import * as api from "./salesforceApi";
 import { confirmProductionWrite } from "./prodSafety";
 
 export type InspectorTab =
-  | "home"
   | "export"
   | "import"
   | "showAll"
@@ -14,7 +13,7 @@ export type InspectorTab =
   | "users"
   | "rest"
   | "org"
-  | "shortcuts";
+  | "heatmap";
 
 function getThemeSetting(): "dark" | "light" | "auto" {
   return (
@@ -39,7 +38,8 @@ function resolveTheme(webviewTheme?: string): "dark" | "light" {
 export function getWebviewHtml(
   webview: vscode.Webview,
   extensionUri: vscode.Uri,
-  initialTab: InspectorTab = "home"
+  initialTab: InspectorTab = "export",
+  frameOrigin?: string
 ): string {
   const mediaRoot = path.join(extensionUri.fsPath, "media");
   const cssPath = path.join(mediaRoot, "inspector.css");
@@ -48,19 +48,26 @@ export function getWebviewHtml(
   const jsUri = webview.asWebviewUri(vscode.Uri.file(jsPath));
   const theme = resolveTheme();
   const nonce = getNonce();
+  // Prefer exact origin (IDE CSP often rejects port wildcards).
+  const frameSrc = frameOrigin
+    ? `${frameOrigin} ${frameOrigin.replace("127.0.0.1", "localhost")}`
+    : "http://127.0.0.1:* http://localhost:*";
+  const heatAttr = frameOrigin
+    ? ` data-heat-api="${frameOrigin.replace(/"/g, "")}"`
+    : "";
 
   return `<!DOCTYPE html>
 <html lang="en" data-theme="${theme}">
 <head>
   <meta charset="UTF-8" />
   <meta http-equiv="Content-Security-Policy"
-    content="default-src 'none'; style-src ${webview.cspSource} 'unsafe-inline'; script-src 'nonce-${nonce}'; font-src ${webview.cspSource}; img-src ${webview.cspSource} data:;" />
+    content="default-src 'none'; style-src ${webview.cspSource} 'unsafe-inline'; script-src 'nonce-${nonce}'; font-src ${webview.cspSource}; img-src ${webview.cspSource} data:; frame-src ${frameSrc}; child-src ${frameSrc};" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <link rel="stylesheet" href="${cssUri}" />
   <title>SFDX Inspector</title>
 </head>
 <body>
-  <div id="app" data-initial-tab="${initialTab}" data-theme="${theme}"></div>
+  <div id="app" data-initial-tab="${initialTab}" data-theme="${theme}"${heatAttr}></div>
   <script nonce="${nonce}" src="${jsUri}"></script>
 </body>
 </html>`;
@@ -76,6 +83,12 @@ function getNonce(): string {
   return text;
 }
 
+/** Set by panel/sidebar so Heat Map host can resolve media/server paths. */
+let extensionRootPath = "";
+export function setExtensionRootPath(fsPath: string): void {
+  extensionRootPath = fsPath;
+}
+
 export async function handleInspectorMessage(
   message: { type: string; payload?: unknown; requestId?: string },
   post: (msg: unknown) => void
@@ -87,8 +100,27 @@ export async function handleInspectorMessage(
 
   try {
     switch (type) {
+      case "ensureHeatMapHost": {
+        if (!extensionRootPath) {
+          throw new Error("Extension root not ready. Reload the Inspector window.");
+        }
+        const { ensureMonitorHost, syncMonitorTargetOrg } = await import(
+          "./monitorHost"
+        );
+        const { baseUrl } = await ensureMonitorHost(extensionRootPath);
+        const alias =
+          (payload as { org?: string } | undefined)?.org ||
+          vscode.workspace
+            .getConfiguration("sushilSfInspector")
+            .get<string>("targetOrg") ||
+          "";
+        syncMonitorTargetOrg(alias);
+        reply({ apiBase: baseUrl, org: alias });
+        break;
+      }
       case "ready": {
         const theme = resolveTheme();
+        const orgs = await listOrgs();
         let org: Record<string, unknown> | null = null;
         try {
           const c = await getConnection();
@@ -100,12 +132,14 @@ export async function handleInspectorMessage(
             apiVersion: c.apiVersion,
             isSandbox: c.isSandbox,
           };
+          reply({ theme, org, orgs });
         } catch (e) {
-          reply({ theme, org: null, orgs: [] }, (e as Error).message);
-          return;
+          // Still return authenticated orgs so the dropdown can be used.
+          reply(
+            { theme, org: null, orgs },
+            orgs.length ? undefined : (e as Error).message
+          );
         }
-        const orgs = await listOrgs();
-        reply({ theme, org, orgs });
         break;
       }
       case "setTheme": {
@@ -118,9 +152,12 @@ export async function handleInspectorMessage(
       }
       case "setOrg": {
         const alias = (payload as { alias: string }).alias;
+        const target = vscode.workspace.workspaceFolders?.length
+          ? vscode.ConfigurationTarget.Workspace
+          : vscode.ConfigurationTarget.Global;
         await vscode.workspace
           .getConfiguration("sushilSfInspector")
-          .update("targetOrg", alias, vscode.ConfigurationTarget.Workspace);
+          .update("targetOrg", alias, target);
         clearConnectionCache();
         const c = await getConnection(true);
         reply({
@@ -255,12 +292,14 @@ export class InspectorPanel {
   public static current: InspectorPanel | undefined;
   private readonly panel: vscode.WebviewPanel;
   private disposables: vscode.Disposable[] = [];
+  private heatFrameOrigin: string | null = null;
 
   private constructor(
     panel: vscode.WebviewPanel,
     private readonly extensionUri: vscode.Uri,
     initialTab: InspectorTab
   ) {
+    setExtensionRootPath(extensionUri.fsPath);
     this.panel = panel;
     this.panel.webview.html = getWebviewHtml(
       this.panel.webview,
@@ -270,15 +309,52 @@ export class InspectorPanel {
     this.panel.onDidDispose(() => this.dispose(), null, this.disposables);
     this.panel.webview.onDidReceiveMessage(
       async (msg) => {
-        if (msg?.type === "openHeatMap") {
+        if (msg?.type === "ensureHeatMapHost") {
           try {
-            const { MonitorPanel } = await import("./monitorPanel");
-            await MonitorPanel.show(this.extensionUri);
-          } catch (e) {
-            void vscode.window.showErrorMessage(
-              e instanceof Error ? e.message : String(e)
+            setExtensionRootPath(this.extensionUri.fsPath);
+            const { ensureMonitorHost, syncMonitorTargetOrg } = await import(
+              "./monitorHost"
             );
+            const { baseUrl } = await ensureMonitorHost(
+              this.extensionUri.fsPath
+            );
+            const alias =
+              (msg.payload as { org?: string } | undefined)?.org ||
+              vscode.workspace
+                .getConfiguration("sushilSfInspector")
+                .get<string>("targetOrg") ||
+              "";
+            syncMonitorTargetOrg(alias);
+            const needsCspPin = this.heatFrameOrigin !== baseUrl;
+            if (needsCspPin) {
+              this.heatFrameOrigin = baseUrl;
+              // Remount with exact frame-src + data-heat-api so the board can show
+              // immediately after reload (avoids orphaned pending requests).
+              this.panel.webview.html = getWebviewHtml(
+                this.panel.webview,
+                this.extensionUri,
+                "heatmap",
+                baseUrl
+              );
+              return;
+            }
+            this.panel.webview.postMessage({
+              type: "ensureHeatMapHost:result",
+              requestId: msg.requestId,
+              data: { apiBase: baseUrl, org: alias },
+            });
+          } catch (e) {
+            this.panel.webview.postMessage({
+              type: "ensureHeatMapHost:result",
+              requestId: msg.requestId,
+              error: e instanceof Error ? e.message : String(e),
+            });
           }
+          return;
+        }
+        // Legacy: openHeatMap now stays inside Inspector (heatmap tab).
+        if (msg?.type === "openHeatMap") {
+          this.panel.webview.postMessage({ type: "navigate", tab: "heatmap" });
           return;
         }
         await handleInspectorMessage(msg, (m) =>
@@ -292,9 +368,13 @@ export class InspectorPanel {
 
   public static show(
     extensionUri: vscode.Uri,
-    initialTab: InspectorTab = "home"
+    initialTab: InspectorTab = "export"
   ): void {
-    const column = vscode.window.activeTextEditor?.viewColumn;
+    // Prefer a single Inspector surface (Heat Map embeds in the left-nav shell).
+    void import("./monitorPanel").then((m) => m.MonitorPanel.closeIfOpen());
+
+    const column =
+      vscode.window.activeTextEditor?.viewColumn || vscode.ViewColumn.Active;
 
     if (InspectorPanel.current) {
       InspectorPanel.current.panel.reveal(column);
@@ -308,7 +388,7 @@ export class InspectorPanel {
     const panel = vscode.window.createWebviewPanel(
       "sushilSfInspector",
       "SFDX Inspector",
-      column || vscode.ViewColumn.One,
+      column,
       {
         enableScripts: true,
         retainContextWhenHidden: true,
@@ -323,9 +403,17 @@ export class InspectorPanel {
     );
   }
 
+  /** Close Inspector if open (used when switching to Heat Map). */
+  public static closeIfOpen(): void {
+    if (InspectorPanel.current) {
+      InspectorPanel.current.panel.dispose();
+    }
+  }
+
   public dispose(): void {
-    InspectorPanel.current = undefined;
-    this.panel.dispose();
+    if (InspectorPanel.current === this) {
+      InspectorPanel.current = undefined;
+    }
     while (this.disposables.length) {
       this.disposables.pop()?.dispose();
     }
@@ -340,6 +428,7 @@ export class InspectorSidebarProvider implements vscode.WebviewViewProvider {
   resolveWebviewView(
     webviewView: vscode.WebviewView
   ): void {
+    setExtensionRootPath(this.extensionUri.fsPath);
     webviewView.webview.options = {
       enableScripts: true,
       localResourceRoots: [vscode.Uri.joinPath(this.extensionUri, "media")],
@@ -354,14 +443,7 @@ export class InspectorSidebarProvider implements vscode.WebviewViewProvider {
         return;
       }
       if (msg.type === "openHeatMap") {
-        try {
-          const { MonitorPanel } = await import("./monitorPanel");
-          await MonitorPanel.show(this.extensionUri);
-        } catch (e) {
-          void vscode.window.showErrorMessage(
-            e instanceof Error ? e.message : String(e)
-          );
-        }
+        InspectorPanel.show(this.extensionUri, "heatmap");
         return;
       }
       await handleInspectorMessage(msg, (m) =>
@@ -405,9 +487,8 @@ function getSidebarHtml(
       <button data-tab="users">Users</button>
       <button data-tab="rest">REST Explorer</button>
       <button data-tab="org">Org &amp; Limits</button>
-      <button data-tab="shortcuts">Shortcuts</button>
       <button id="openHeatMap" class="primary">Org Live Heat Map</button>
-      <button data-tab="home" class="ghost">Open Full Inspector</button>
+      <button data-tab="export" class="ghost">Open Full Inspector</button>
     </div>
   </div>
   <script nonce="${nonce}">

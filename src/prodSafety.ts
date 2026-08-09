@@ -52,7 +52,7 @@ export async function confirmProductionWrite(
     if (pick === "Open Settings") {
       await vscode.commands.executeCommand(
         "workbench.action.openSettings",
-        "sushilSfInspector.allowWritesOnProduction"
+        "Allow writes on production"
       );
     }
     return false;

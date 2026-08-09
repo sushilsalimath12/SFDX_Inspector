@@ -81,8 +81,11 @@ async function main() {
   let bannedHit = "";
   function scanFile(file) {
     const text = fs.readFileSync(file, "utf8").toLowerCase();
+    // Allow code/CSS uses of "cursor" (caret position, cursor:pointer) — ban product branding only.
     const cleaned = text
       .replace(/cursor\s*:/g, "")
+      .replace(/\b(get|set|is)?cursor[a-z0-9_]*/g, "")
+      .replace(/\bcursor\b\s*[=,\)\]\.]/g, "")
       .replace(/forbidden keyword/g, "")
       .replace(/includes\(["']stryker["']\)/g, "")
       .replace(/includes\(["']cursor["']\)/g, "")

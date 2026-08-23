@@ -7,18 +7,20 @@ VS Code extension with Salesforce Inspector–style tools in the editor, plus a 
 After install:
 
 - **Org Live Heat Map:** `Ctrl+Shift+H` / `Cmd+Shift+H`, or **SFDX Inspector: Org Live Heat Map** from the Command Palette
+- **Job Tracking:** Command Palette → **SFDX Inspector: Job Tracking**, or the **Job Tracking** nav item (next to Org Live Heat Map)
 - Or click the **SFDX Inspector** icon in the Activity Bar
 
 1. Pick your target org in the top bar dropdown.
-2. Use Data Export, Show All Data, REST Explorer, Heat Map, and the other tools.
+2. Use Data Export, Show All Data, REST Explorer, Heat Map, Job Tracking feature.
 
 ## Features
 
 | Tool | What it does |
 |------|----------------|
 | **Org Live Heat Map** | Real-time war-room: Future / Queueable / Batch / Flows, failures, reliability chart, audit feed (opens inside the editor). Zoom in/out to fit your screen. |
+| **Job Tracking** | Paste a job Id — auto-detects Bulk API 1.0, Batch / Future / Queueable / Scheduled Apex and shows Salesforce-native detail, plus Bulk v1 request/response record tables. |
 | **Data Export** | Multi-tab SOQL editor, results grid, CSV export, filter |
-| **Data Import** | Insert / update / upsert / delete from CSV — **production writes locked by default** |
+| **Data Import** | Insert / update / upsert / delete from CSV - **production writes locked by default** |
 | **Show All Data** | Paste a record Id and inspect every field |
 | **Objects** | Browse sObjects and field describe metadata |
 | **Users** | Search users by name/username/email; open in Salesforce |
@@ -29,7 +31,7 @@ After install:
 
 Marketing shots use **synthetic / masked demo data** only (no customer org content).
 
-![Org Live Heat Map — simulation war-room](media/screenshots/heatmap-demo.png)
+![Org Live Heat Map - simulation war-room](media/screenshots/heatmap-demo.png)
 
 ![Inspector home with Heat Map entry](media/screenshots/inspector-home.png)
 
@@ -74,4 +76,4 @@ Access tokens stay on your machine via Salesforce CLI. The extension calls your 
 
 ## License
 
-MIT
+ss

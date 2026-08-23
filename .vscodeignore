@@ -13,6 +13,7 @@ tsconfig.json
 test-results.json
 test-results-heatmap.json
 test-results*.json
+unit-test-results.json
 media/icon-128.png
 media/icon-256.png
 .sfdx/**

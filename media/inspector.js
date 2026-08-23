@@ -210,6 +210,16 @@
     orgInfo: null,
     importPreview: null,
     restResult: null,
+    jobIdDraft: "",
+    jobTrack: null,
+    jobTrackBusy: false,
+    jobTrackError: null,
+    jobView: "json", // json | request | response
+    jobBulkTables: null,
+    jobBulkTablesBusy: false,
+    jobRequestPage: 1,
+    jobResponsePage: 1,
+    jobOutputFilter: "",
     resultFilter: "",
     activityLog: [],
     soqlCollapsed: false,
@@ -337,6 +347,7 @@
     rest: "REST Explorer",
     org: "Org & Limits",
     heatmap: "Org Live Heat Map",
+    jobs: "Job Tracking",
   };
 
   function render() {
@@ -379,6 +390,7 @@
           ${navBtn("rest", "REST Explorer")}
           ${navBtn("org", "Org & Limits")}
           ${navBtn("heatmap", "Org Live Heat Map")}
+          ${navBtn("jobs", "Job Tracking")}
         </div>
         <div class="activity-panel">
           <div class="activity-head">
@@ -631,6 +643,8 @@
         return err + renderOrg();
       case "heatmap":
         return err + renderHeatMap();
+      case "jobs":
+        return err + renderJobs();
       default:
         return err + renderExport();
     }
@@ -1140,6 +1154,249 @@
     `;
   }
 
+  function isBulkV1Kind(kind) {
+    return kind === "bulkV1" || kind === "bulkV1Batch";
+  }
+
+  const JOB_RECORD_PAGE_SIZE = 1000;
+
+  function jobRecordPageInfo(rows, page) {
+    const totalRows = Array.isArray(rows) ? rows.length : 0;
+    const totalPages = Math.max(1, Math.ceil(totalRows / JOB_RECORD_PAGE_SIZE) || 1);
+    const current = Math.min(Math.max(1, Number(page) || 1), totalPages);
+    const start = (current - 1) * JOB_RECORD_PAGE_SIZE;
+    const slice = totalRows ? rows.slice(start, start + JOB_RECORD_PAGE_SIZE) : [];
+    return {
+      current,
+      totalPages,
+      totalRows,
+      start,
+      end: Math.min(start + slice.length, totalRows),
+      slice,
+    };
+  }
+
+  function renderJobPager(kind, pageInfo) {
+    if (!pageInfo.totalRows) {
+      return "";
+    }
+    const { current, totalPages, start, end, totalRows } = pageInfo;
+    return `
+      <div class="job-pager">
+        <button type="button" class="btn secondary" data-job-page="prev" data-job-page-kind="${kind}" ${current <= 1 ? "disabled" : ""}>Previous</button>
+        <span class="job-pager-label">${current} of ${totalPages}</span>
+        <button type="button" class="btn secondary" data-job-page="next" data-job-page-kind="${kind}" ${current >= totalPages ? "disabled" : ""}>Next</button>
+        <span class="job-pager-range">Showing ${start + 1}–${end} of ${totalRows} · ${JOB_RECORD_PAGE_SIZE}/page</span>
+      </div>`;
+  }
+
+  function filterJobTableRows(rows, keyword) {
+    const q = (keyword || "").trim().toLowerCase();
+    if (!q) return rows || [];
+    return (rows || []).filter((r) => {
+      const cells = r.cells || {};
+      if (
+        Object.values(cells).some((v) =>
+          String(v ?? "")
+            .toLowerCase()
+            .includes(q)
+        )
+      ) {
+        return true;
+      }
+      return [r.batchId, r.error, r.success === false ? "error" : r.success === true ? "success" : ""]
+        .some((v) =>
+          String(v ?? "")
+            .toLowerCase()
+            .includes(q)
+        );
+    });
+  }
+
+  function renderJobOutputSearch(extraMeta = "") {
+    const q = state.jobOutputFilter || "";
+    return `
+      <div class="row job-search-row">
+        <input id="jobOutputFilter" class="filter-input job-output-filter" type="search"
+          placeholder="Search output — Row A0001, BatchId, Error, field values…"
+          value="${esc(q)}" spellcheck="false" />
+        ${extraMeta ? `<span class="job-search-meta">${extraMeta}</span>` : ""}
+      </div>
+      <div class="job-search-hint">Match request ↔ response by the same <strong>BatchId</strong> + <strong>Row</strong> (e.g. Row A0042).</div>`;
+  }
+
+  function renderJobRecordTable(columns, rows, mode, keyword) {
+    if (!rows || !rows.length) {
+      return `<div class="banner info">No ${mode} records${keyword ? " match this search" : " loaded for this job"}.</div>`;
+    }
+    const cols = (columns && columns.length
+      ? columns
+      : Object.keys(rows[0].cells || {})).filter(Boolean);
+    const head = cols.map((c) => `<th>${esc(c)}</th>`).join("");
+    const body = rows
+      .map((r) => {
+        const fail = mode === "response" && r.success === false;
+        const ok = mode === "response" && r.success === true;
+        const rowClass = fail ? "job-row-fail" : ok ? "job-row-ok" : "";
+        const tds = cols
+          .map((c) => {
+            const val = r.cells?.[c] ?? "";
+            const isResult = c === "Result";
+            const cls = isResult
+              ? fail
+                ? "job-cell-fail"
+                : ok
+                  ? "job-cell-ok"
+                  : ""
+              : "";
+            const wide = /^(Error|Message|errors|Row)$/i.test(c) ? " job-cell-wide" : "";
+            const shown = keyword ? highlightMatch(val, keyword) : esc(val);
+            return `<td class="${cls}${wide}" title="${esc(val)}">${shown}</td>`;
+          })
+          .join("");
+        return `<tr class="${rowClass}">${tds}</tr>`;
+      })
+      .join("");
+    return `
+      <div class="grid-wrap job-grid-wrap">
+        <table class="data job-record-table">
+          <thead><tr>${head}</tr></thead>
+          <tbody>${body}</tbody>
+        </table>
+      </div>`;
+  }
+
+  function renderJobs() {
+    const t = state.jobTrack;
+    const outcome = t?.outcome || "unknown";
+    const outcomeClass =
+      outcome === "success"
+        ? "success"
+        : outcome === "failure"
+          ? "failure"
+          : outcome === "running"
+            ? "running"
+            : "unknown";
+    const statusClass =
+      outcome === "success" ? "ok" : outcome === "failure" ? "err" : "";
+    const bulkV1 = t && isBulkV1Kind(t.kind);
+    const view = state.jobView || "json";
+    const tables = state.jobBulkTables;
+    const filter = state.jobOutputFilter || "";
+    let bodyHtml = "";
+    if (t) {
+      if (view === "json") {
+        const text = t.detailText || "";
+        const lines = text.split(/\r?\n/);
+        const q = filter.trim().toLowerCase();
+        const matchedLines = q
+          ? lines.filter((l) => l.toLowerCase().includes(q))
+          : lines;
+        const shown = q
+          ? matchedLines.length
+            ? matchedLines.join("\n")
+            : "(no matching lines in job JSON)"
+          : text;
+        const meta = q
+          ? `${matchedLines.length} / ${lines.length} lines`
+          : "";
+        bodyHtml = `
+          ${renderJobOutputSearch(meta)}
+          <pre class="job-terminal job-terminal-${outcomeClass}" id="jobTerminal">${
+            q ? highlightMatch(shown, filter) : esc(shown)
+          }</pre>`;
+      } else if (state.jobBulkTablesBusy) {
+        bodyHtml = `
+          ${renderJobOutputSearch()}
+          <div class="banner info">Loading Bulk v1 ${view} records…</div>`;
+      } else if (!tables) {
+        bodyHtml = `
+          ${renderJobOutputSearch()}
+          <div class="banner info">Click “Load ${view} records” to fetch Bulk API 1.0 batch request/result rows.</div>`;
+      } else if (view === "request") {
+        const filtered = filterJobTableRows(tables.requestRows, filter);
+        const pageInfo = jobRecordPageInfo(filtered, state.jobRequestPage);
+        state.jobRequestPage = pageInfo.current;
+        const meta = filter.trim()
+          ? `${filtered.length} / ${tables.requestRows.length} rows`
+          : "";
+        bodyHtml = `
+          ${renderJobOutputSearch(meta)}
+          <div class="job-table-meta">${tables.requestRows.length} request row(s) · ${tables.batchCount} batch(es) · contentType=${esc(tables.contentType || "")}</div>
+          ${renderJobPager("request", pageInfo)}
+          ${renderJobRecordTable(tables.requestColumns, pageInfo.slice, "request", filter)}
+          ${renderJobPager("request", pageInfo)}`;
+      } else {
+        const filtered = filterJobTableRows(tables.responseRows, filter);
+        const pageInfo = jobRecordPageInfo(filtered, state.jobResponsePage);
+        state.jobResponsePage = pageInfo.current;
+        const meta = filter.trim()
+          ? `${filtered.length} / ${tables.responseRows.length} rows`
+          : "";
+        bodyHtml = `
+          ${renderJobOutputSearch(meta)}
+          <div class="job-table-meta">
+            <span class="job-cell-ok">${tables.successCount} success</span>
+            · <span class="job-cell-fail">${tables.failureCount} error</span>
+            · ${tables.responseRows.length} response row(s)
+          </div>
+          ${renderJobPager("response", pageInfo)}
+          ${renderJobRecordTable(tables.responseColumns, pageInfo.slice, "response", filter)}
+          ${renderJobPager("response", pageInfo)}`;
+      }
+    }
+    return `
+      <div class="panel stack job-track">
+        <div class="banner info">
+          Paste a Salesforce job Id. Inspector auto-detects Bulk API 1.0, Batch Apex, Future, Queueable, or Scheduled Apex and shows the org’s native job detail below.
+        </div>
+        <div class="row job-track-row">
+          <input id="jobIdInput" class="job-id-input" style="flex:1" value="${esc(state.jobIdDraft || "")}"
+            placeholder="Job Id — e.g. 750… (Bulk) or 707… (Async Apex)" spellcheck="false" />
+          <button class="btn" id="btnTrackJob" ${state.jobTrackBusy ? "disabled" : ""}>
+            ${state.jobTrackBusy ? "Looking up…" : "Track job"}
+          </button>
+        </div>
+        ${
+          state.jobTrackError
+            ? `<div class="banner error job-track-error"><span class="banner-msg">${esc(state.jobTrackError)}</span></div>`
+            : ""
+        }
+        ${
+          t
+            ? `<div class="job-meta">
+                <span class="chip job-kind">${esc(t.kindLabel || t.kind)}</span>
+                <span class="job-outcome job-outcome-${outcomeClass}">${esc(t.outcomeLabel || outcomeClass.toUpperCase())}</span>
+                <span class="status ${statusClass}">${esc(t.summary || "")}</span>
+                <span class="job-detected" title="How this job type was resolved">${esc(t.detectedBy || "")}</span>
+              </div>
+              ${
+                bulkV1
+                  ? `<div class="row job-view-tabs">
+                      <button type="button" class="btn secondary ${view === "json" ? "active" : ""}" data-job-view="json">Job JSON</button>
+                      <button type="button" class="btn secondary ${view === "request" ? "active" : ""}" data-job-view="request">Request records</button>
+                      <button type="button" class="btn secondary ${view === "response" ? "active" : ""}" data-job-view="response">Response records</button>
+                      <button type="button" class="btn secondary" id="btnLoadBulkV1Records" ${state.jobBulkTablesBusy ? "disabled" : ""}>
+                        ${state.jobBulkTablesBusy ? "Loading…" : state.jobBulkTables ? "Refresh records" : "Load request / response tables"}
+                      </button>
+                    </div>`
+                  : ""
+              }
+              <label class="job-term-label">${
+                view === "json"
+                  ? `Output terminal · ${esc(t.outcomeLabel || "")}`
+                  : view === "request"
+                    ? "Bulk v1 request records"
+                    : "Bulk v1 response records · success / error"
+              }</label>
+              ${bodyHtml}`
+            : state.jobTrackError
+              ? ""
+              : `<div class="banner info">No job loaded yet. Enter an Id and click Track job.</div>`
+        }
+      </div>`;
+  }
+
   function renderOrg() {
     const info = state.orgInfo;
     if (!info) {
@@ -1184,9 +1441,143 @@
     if (state.tab === "objects") bindObjects();
     if (state.tab === "users") bindUsers();
     if (state.tab === "rest") bindRest();
+    if (state.tab === "jobs") bindJobs();
     if (state.tab === "heatmap") {
       /* iframe is self-contained; logs arrive via postMessage */
     }
+  }
+
+  function bindJobs() {
+    const input = document.getElementById("jobIdInput");
+    input?.addEventListener("input", () => {
+      state.jobIdDraft = input.value || "";
+    });
+    input?.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        document.getElementById("btnTrackJob")?.click();
+      }
+    });
+
+    document.getElementById("btnTrackJob")?.addEventListener("click", async () => {
+      const jobId = (document.getElementById("jobIdInput")?.value || "").trim();
+      state.jobIdDraft = jobId;
+      if (!jobId) {
+        state.jobTrack = null;
+        state.jobTrackError = "Enter a Salesforce job Id first.";
+        state.error = state.jobTrackError;
+        render();
+        pushLog(state.jobTrackError, "error");
+        return;
+      }
+      state.jobTrackBusy = true;
+      state.jobTrackError = null;
+      state.jobBulkTables = null;
+      state.jobRequestPage = 1;
+      state.jobResponsePage = 1;
+      state.jobOutputFilter = "";
+      state.jobView = "json";
+      state.error = null;
+      render();
+      pushLog(`Tracking job ${jobId}…`);
+      try {
+        state.jobTrack = await request("trackJob", { jobId });
+        state.jobTrackBusy = false;
+        state.jobTrackError = null;
+        const outcome = state.jobTrack.outcome || "unknown";
+        pushLog(
+          `${state.jobTrack.outcomeLabel || outcome.toUpperCase()} · ${state.jobTrack.kindLabel || state.jobTrack.kind} · ${state.jobTrack.summary || ""}`,
+          outcome === "failure" ? "error" : outcome === "success" ? "ok" : "info"
+        );
+        render();
+      } catch (e) {
+        state.jobTrackBusy = false;
+        state.jobTrack = null;
+        state.jobBulkTables = null;
+        state.jobRequestPage = 1;
+        state.jobResponsePage = 1;
+        state.jobTrackError =
+          e.message ||
+          "Job Id is invalid or was not found in this org.";
+        state.error = state.jobTrackError;
+        render();
+        pushLog(state.jobTrackError, "error");
+      }
+    });
+
+    document.querySelectorAll("[data-job-view]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.jobView = btn.getAttribute("data-job-view") || "json";
+        render();
+      });
+    });
+
+    const jobFilterInput = document.getElementById("jobOutputFilter");
+    jobFilterInput?.addEventListener("input", () => {
+      state.jobOutputFilter = jobFilterInput.value || "";
+      state.jobRequestPage = 1;
+      state.jobResponsePage = 1;
+      render();
+      const again = document.getElementById("jobOutputFilter");
+      if (again) {
+        again.focus();
+        const n = again.value.length;
+        try {
+          again.setSelectionRange(n, n);
+        } catch {
+          /* ignore */
+        }
+      }
+    });
+
+    document.querySelectorAll("[data-job-page]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const kind = btn.getAttribute("data-job-page-kind") || "response";
+        const dir = btn.getAttribute("data-job-page");
+        const rawRows =
+          kind === "request"
+            ? state.jobBulkTables?.requestRows
+            : state.jobBulkTables?.responseRows;
+        const rows = filterJobTableRows(rawRows, state.jobOutputFilter);
+        const pageKey = kind === "request" ? "jobRequestPage" : "jobResponsePage";
+        const info = jobRecordPageInfo(rows, state[pageKey]);
+        if (dir === "prev") {
+          state[pageKey] = Math.max(1, info.current - 1);
+        } else if (dir === "next") {
+          state[pageKey] = Math.min(info.totalPages, info.current + 1);
+        }
+        render();
+      });
+    });
+
+    document.getElementById("btnLoadBulkV1Records")?.addEventListener("click", async () => {
+      if (!state.jobTrack || !isBulkV1Kind(state.jobTrack.kind)) return;
+      state.jobBulkTablesBusy = true;
+      render();
+      pushLog("Loading Bulk v1 request/response records…");
+      try {
+        state.jobBulkTables = await request("loadBulkV1Records", {
+          jobId: state.jobTrack.jobId,
+          raw: state.jobTrack.raw,
+        });
+        state.jobBulkTablesBusy = false;
+        state.jobRequestPage = 1;
+        state.jobResponsePage = 1;
+        if (state.jobView === "json") {
+          state.jobView = "response";
+        }
+        pushLog(
+          `Loaded Bulk v1 tables · ${state.jobBulkTables.requestRows.length} request · ${state.jobBulkTables.responseRows.length} response · ${state.jobBulkTables.successCount} ok / ${state.jobBulkTables.failureCount} err`,
+          state.jobBulkTables.failureCount ? "error" : "ok"
+        );
+        render();
+      } catch (e) {
+        state.jobBulkTablesBusy = false;
+        render();
+        showError(e.message || "Could not load Bulk v1 records");
+      }
+    });
+
   }
 
   function currentExportTab() {

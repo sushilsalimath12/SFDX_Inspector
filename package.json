@@ -1,10 +1,10 @@
 {
   "name": "sushil-salesforce-inspector",
   "displayName": "SFDX Inspector",
-  "description": "SOQL Export, Import with production write locks, REST Explorer, and Org Live Heat Map — real-time async/flow/failure war-room inside the editor.",
-  "version": "1.3.6",
+  "description": "SOQL Export, Import with production write locks, REST Explorer, Org Live Heat Map, and Job Tracking — Bulk API 1.0 and Async Apex job detail inside the editor.",
+  "version": "1.4.0",
   "publisher": "sushilsalimath",
-  "license": "MIT",
+  "license": "ss",
   "engines": {
     "vscode": "^1.85.0"
   },
@@ -26,6 +26,8 @@
     "event monitoring",
     "org monitor",
     "batch apex",
+    "bulk api",
+    "job tracking",
     "sushil"
   ],
   "activationEvents": [
@@ -51,6 +53,11 @@
       {
         "command": "sushilSfInspector.openHeatMap",
         "title": "Org Live Heat Map",
+        "category": "SFDX Inspector"
+      },
+      {
+        "command": "sushilSfInspector.jobTracking",
+        "title": "Job Tracking",
         "category": "SFDX Inspector"
       },
       {
@@ -118,6 +125,9 @@
           "command": "sushilSfInspector.openHeatMap"
         },
         {
+          "command": "sushilSfInspector.jobTracking"
+        },
+        {
           "command": "sushilSfInspector.dataExport"
         },
         {
@@ -180,7 +190,9 @@
     "watch": "tsc -watch -p ./",
     "package": "vsce package --no-dependencies",
     "lint": "tsc --noEmit",
-    "test:smoke": "node scripts/smoke-test.js"
+    "test:unit": "npm run compile && node scripts/job-tracking-unit-test.js",
+    "test:smoke": "node scripts/smoke-test.js",
+    "test": "npm run test:unit"
   },
   "devDependencies": {
     "@types/node": "^20.11.0",

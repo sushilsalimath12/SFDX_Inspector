@@ -39,6 +39,9 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand("sushilSfInspector.openHeatMap", () =>
       open("heatmap")
     ),
+    vscode.commands.registerCommand("sushilSfInspector.jobTracking", () =>
+      open("jobs")
+    ),
     vscode.commands.registerCommand("sushilSfInspector.refreshOrg", () => {
       clearConnectionCache();
       vscode.window.showInformationMessage(

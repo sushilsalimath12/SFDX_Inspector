@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.4.0
+
+- **Job Tracking** tab - paste a job Id and auto-detect Bulk API 1.0, Batch Apex, Future, Queueable, or Scheduled Apex
+
+
 ## 1.3.6
 
 - Heat Map: reliable in-editor host (`ensureHeatMapHost`), CSP remount seeds host URL, crisp CSS zoom, live lanes for Future / Queueable / Batch / Flows

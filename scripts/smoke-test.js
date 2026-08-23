@@ -57,6 +57,8 @@ async function main() {
     "out/connection.js",
     "out/salesforceApi.js",
     "out/inspectorPanel.js",
+    "out/jobTracking.js",
+    "out/bulkV1Parse.js",
   ]) {
     const p = path.join(root, f);
     if (fs.existsSync(p)) pass(`asset:${f}`, "present");

@@ -13,7 +13,8 @@ export type InspectorTab =
   | "users"
   | "rest"
   | "org"
-  | "heatmap";
+  | "heatmap"
+  | "jobs";
 
 function getThemeSetting(): "dark" | "light" | "auto" {
   return (
@@ -268,6 +269,31 @@ export async function handleInspectorMessage(
         reply(await api.searchUsers(term || ""));
         break;
       }
+      case "trackJob": {
+        const { jobId } = payload as { jobId: string };
+        const { trackJob } = await import("./jobTracking");
+        reply(await trackJob(jobId || ""));
+        break;
+      }
+      case "downloadJobArtifacts": {
+        const p = payload as {
+          jobId: string;
+          kind: import("./jobTracking").JobKind;
+          which: "request" | "response" | "all";
+          raw?: unknown;
+        };
+        const { downloadJobArtifacts } = await import("./jobTracking");
+        reply(
+          await downloadJobArtifacts(p.jobId, p.kind, p.which, p.raw)
+        );
+        break;
+      }
+      case "loadBulkV1Records": {
+        const p = payload as { jobId: string; raw?: unknown };
+        const { fetchBulkV1RecordTables } = await import("./jobTracking");
+        reply(await fetchBulkV1RecordTables(p.jobId || "", p.raw));
+        break;
+      }
       case "openExternal": {
         const { url } = payload as { url: string };
         await vscode.env.openExternal(vscode.Uri.parse(url));
@@ -488,6 +514,7 @@ function getSidebarHtml(
       <button data-tab="rest">REST Explorer</button>
       <button data-tab="org">Org &amp; Limits</button>
       <button id="openHeatMap" class="primary">Org Live Heat Map</button>
+      <button data-tab="jobs">Job Tracking</button>
       <button data-tab="export" class="ghost">Open Full Inspector</button>
     </div>
   </div>

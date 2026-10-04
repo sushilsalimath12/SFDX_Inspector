@@ -1,5 +1,11 @@
 import * as vscode from "vscode";
 import { getConnection, OrgConnection } from "./connection";
+import {
+  normalizeQueryPlans,
+  normalizeSoqlForExplain,
+  summarizeQueryCost,
+  QueryPlan,
+} from "./queryCost";
 
 export interface QueryResult {
   totalSize: number;
@@ -201,6 +207,51 @@ export async function runSoql(
     nextRecordsUrl: next,
     records,
     columns: collectColumns(records),
+    elapsedMs: Date.now() - started,
+  };
+}
+
+export interface QueryCostResult {
+  soql: string;
+  plans: QueryPlan[];
+  bestRelativeCost: number | null;
+  selective: boolean | null;
+  planCount: number;
+  elapsedMs: number;
+}
+
+/** Query Plan / relative cost via REST explain (does not execute the query). */
+export async function explainSoql(soql: string): Promise<QueryCostResult> {
+  const started = Date.now();
+  const query = normalizeSoqlForExplain(soql);
+  if (!query) {
+    throw new Error("SOQL is empty");
+  }
+  if (!/^\s*select\b/i.test(query)) {
+    throw new Error("Query Cost requires a SELECT statement");
+  }
+
+  const res = await sfFetch(`query?explain=${encodeURIComponent(query)}`);
+  const body = await readJson(res);
+
+  if (!res.ok) {
+    const errBody = body as
+      | Array<{ message?: string; errorCode?: string }>
+      | { message?: string; errorCode?: string };
+    const msg = Array.isArray(errBody)
+      ? errBody[0]?.message || errBody[0]?.errorCode
+      : errBody?.message || errBody?.errorCode || res.statusText;
+    throw new Error(String(msg || "Failed to calculate query cost"));
+  }
+
+  const plans = normalizeQueryPlans(body);
+  const summary = summarizeQueryCost(plans);
+  return {
+    soql: query,
+    plans,
+    bestRelativeCost: summary.bestRelativeCost,
+    selective: summary.selective,
+    planCount: summary.planCount,
     elapsedMs: Date.now() - started,
   };
 }

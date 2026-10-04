@@ -624,6 +624,175 @@
     }
   }
 
+  function closeQueryCostDialog() {
+    document.getElementById("queryCostModal")?.remove();
+  }
+
+  function clearTabQueryCost(tab) {
+    if (!tab) return;
+    tab.queryCost = null;
+    tab.queryCostKey = null;
+    tab.queryCostError = null;
+    tab.queryCostPromise = null;
+  }
+
+  /** Prefetch explain in parallel with Run Query so the button can open instantly. */
+  function prefetchQueryCost(tab, soql) {
+    if (!tab) return Promise.resolve(null);
+    const key = normalizeSoql(soql);
+    tab.queryCost = null;
+    tab.queryCostError = null;
+    tab.queryCostKey = key;
+    const p = request("explainSoql", { soql })
+      .then((cost) => {
+        if (tab.queryCostKey === key) {
+          tab.queryCost = cost;
+          tab.queryCostError = null;
+        }
+        return cost;
+      })
+      .catch((e) => {
+        if (tab.queryCostKey === key) {
+          tab.queryCost = null;
+          tab.queryCostError = e.message || String(e);
+        }
+        return null;
+      });
+    tab.queryCostPromise = p;
+    return p;
+  }
+
+  async function resolveQueryCost(tab, soql) {
+    const key = normalizeSoql(soql);
+    if (tab.queryCost && tab.queryCostKey === key) {
+      return tab.queryCost;
+    }
+    if (tab.queryCostPromise && tab.queryCostKey === key) {
+      const cached = await tab.queryCostPromise;
+      if (cached) return cached;
+      if (tab.queryCostError) throw new Error(tab.queryCostError);
+    }
+    const cost = await request("explainSoql", { soql });
+    tab.queryCost = cost;
+    tab.queryCostKey = key;
+    tab.queryCostError = null;
+    tab.queryCostPromise = Promise.resolve(cost);
+    return cost;
+  }
+
+  function bindQueryCostModalChrome(el) {
+    el.querySelector("#queryCostClose")?.addEventListener("click", closeQueryCostDialog);
+    el.addEventListener("click", (e) => {
+      if (e.target === el) closeQueryCostDialog();
+    });
+    const onKey = (e) => {
+      if (e.key === "Escape") {
+        closeQueryCostDialog();
+        document.removeEventListener("keydown", onKey);
+      }
+    };
+    document.addEventListener("keydown", onKey);
+  }
+
+  function showQueryCostLoadingDialog(soql) {
+    closeQueryCostDialog();
+    const el = document.createElement("div");
+    el.id = "queryCostModal";
+    el.className = "modal";
+    el.setAttribute("role", "dialog");
+    el.setAttribute("aria-modal", "true");
+    el.setAttribute("aria-labelledby", "queryCostTitle");
+    el.innerHTML = `
+      <div class="modal-card query-cost-card">
+        <div class="modal-header">
+          <h2 id="queryCostTitle">Query Cost</h2>
+          <button type="button" class="modal-close" id="queryCostClose" title="Close" aria-label="Close">×</button>
+        </div>
+        <p class="status">Loading query plan…</p>
+        <pre class="qc-soql">${esc(soql || "")}</pre>
+      </div>`;
+    document.body.appendChild(el);
+    bindQueryCostModalChrome(el);
+  }
+
+  function showQueryCostDialog(cost) {
+    closeQueryCostDialog();
+    const plans = Array.isArray(cost?.plans) ? cost.plans : [];
+    const selective =
+      cost?.selective === true
+        ? `<span class="qc-badge ok">Selective (≤ 1.0)</span>`
+        : cost?.selective === false
+          ? `<span class="qc-badge warn">Not selective (&gt; 1.0)</span>`
+          : `<span class="qc-badge">No plan</span>`;
+    const best =
+      cost?.bestRelativeCost == null ? "—" : String(cost.bestRelativeCost);
+    const planRows = plans.length
+      ? plans
+          .map((p, i) => {
+            const notes = (p.notes || [])
+              .map(
+                (n) =>
+                  `<li>${esc(n.description || "")}${
+                    n.fields?.length ? ` <span class="muted">[${esc(n.fields.join(", "))}]</span>` : ""
+                  }</li>`
+              )
+              .join("");
+            return `<tr>
+              <td>${i + 1}</td>
+              <td><strong>${esc(p.relativeCost)}</strong></td>
+              <td>${esc(p.leadingOperationType || "—")}</td>
+              <td>${esc(p.sobjectType || "—")}</td>
+              <td>${esc(p.cardinality)}</td>
+              <td>${esc(p.sobjectCardinality)}</td>
+              <td>${esc((p.fields || []).join(", ") || "—")}</td>
+              <td>${notes ? `<ul class="qc-notes">${notes}</ul>` : "—"}</td>
+            </tr>`;
+          })
+          .join("")
+      : `<tr><td colspan="8" class="muted">No query plans returned.</td></tr>`;
+
+    const el = document.createElement("div");
+    el.id = "queryCostModal";
+    el.className = "modal";
+    el.setAttribute("role", "dialog");
+    el.setAttribute("aria-modal", "true");
+    el.setAttribute("aria-labelledby", "queryCostTitle");
+    el.innerHTML = `
+      <div class="modal-card query-cost-card">
+        <div class="modal-header">
+          <h2 id="queryCostTitle">Query Cost</h2>
+          <button type="button" class="modal-close" id="queryCostClose" title="Close" aria-label="Close">×</button>
+        </div>
+        <div class="qc-summary">
+          <div><span class="muted">Best relative cost</span><div class="qc-metric">${esc(best)}</div></div>
+          <div><span class="muted">Selectivity</span><div>${selective}</div></div>
+          <div><span class="muted">Plans</span><div class="qc-metric">${esc(cost?.planCount ?? plans.length)}</div></div>
+          <div><span class="muted">Explain time</span><div class="qc-metric">${esc(cost?.elapsedMs ?? "—")} ms</div></div>
+        </div>
+        <p class="muted qc-hint">Relative cost compares the plan to the SOQL selective-query threshold. Values &gt; 1.0 usually mean the query is not selective.</p>
+        <pre class="qc-soql">${esc(cost?.soql || "")}</pre>
+        <div class="qc-table-wrap">
+          <table class="data qc-table">
+            <thead>
+              <tr>
+                <th>#</th>
+                <th>Relative Cost</th>
+                <th>Leading Op</th>
+                <th>Object</th>
+                <th>Cardinality</th>
+                <th>Object Cardinality</th>
+                <th>Fields</th>
+                <th>Notes</th>
+              </tr>
+            </thead>
+            <tbody>${planRows}</tbody>
+          </table>
+        </div>
+      </div>`;
+    document.body.appendChild(el);
+    bindQueryCostModalChrome(el);
+  }
+
   function renderTab() {
     const err = state.error ? errorBannerHtml(state.error) : "";
     switch (state.tab) {
@@ -710,6 +879,11 @@
           <div class="export-actions-row">
             <div class="row">
               <button class="btn" id="runSoql">Run Query</button>
+              <button class="btn secondary" id="queryCost" ${result ? "" : "disabled"} title="${
+                result && tab.queryCost && tab.queryCostKey === normalizeSoql(tab.soql)
+                  ? "Open cached query plan (ready)"
+                  : "Salesforce query plan / relative cost"
+              }">Query Cost</button>
               <button class="btn secondary" id="copySoql">Copy SOQL</button>
               <button class="btn secondary" id="copyCsv" ${result ? "" : "disabled"}>Copy CSV</button>
               <button class="btn secondary" id="exportCsv" ${result ? "" : "disabled"}>Download CSV</button>
@@ -1615,10 +1789,44 @@
         name: `Query ${id}`,
         soql: "SELECT Id FROM Account LIMIT 10",
         result: null,
+        queryCost: null,
+        queryCostKey: null,
       });
       state.activeExport = id;
       pushLog(`Opened Query ${id}`);
       render();
+    });
+    document.getElementById("queryCost")?.addEventListener("click", async () => {
+      const tab = currentExportTab();
+      if (!tab?.result) return;
+      const soql = document.getElementById("soqlInput")?.value || tab.soql || "";
+      const key = normalizeSoql(soql);
+      if (tab.queryCost && tab.queryCostKey === key) {
+        showQueryCostDialog(tab.queryCost);
+        pushLog(
+          `Query Cost · relative ${tab.queryCost.bestRelativeCost ?? "n/a"} · ${tab.queryCost.planCount} plan(s) (cached)`,
+          "ok"
+        );
+        return;
+      }
+      const btn = document.getElementById("queryCost");
+      if (btn) btn.disabled = true;
+      showQueryCostLoadingDialog(soql);
+      pushLog("Query Cost: loading plan…");
+      try {
+        const cost = await resolveQueryCost(tab, soql);
+        if (!document.getElementById("queryCostModal")) return;
+        showQueryCostDialog(cost);
+        pushLog(
+          `Query Cost · relative ${cost.bestRelativeCost ?? "n/a"} · ${cost.planCount} plan(s) · ${cost.elapsedMs} ms`,
+          "ok"
+        );
+      } catch (e) {
+        closeQueryCostDialog();
+        showError(e.message);
+      } finally {
+        if (btn && currentExportTab()?.result) btn.disabled = false;
+      }
     });
     document.getElementById("copySoql")?.addEventListener("click", async () => {
       const soql = document.getElementById("soqlInput")?.value || "";
@@ -1657,6 +1865,7 @@
         if (tab) {
           tab.soql = item.soql;
           tab.result = null;
+          clearTabQueryCost(tab);
         }
         state.queryTagDraft = item.tag || "";
         state.soqlCollapsed = false;
@@ -1701,6 +1910,8 @@
       const status = document.getElementById("queryStatus");
       if (status) status.textContent = "Running…";
       pushLog(`SOQL start on ${state.org?.alias || "default"}`);
+      // Overlap explain with the query so Query Cost is ready when results arrive.
+      prefetchQueryCost(tab, soql);
       try {
         const result = await request("runSoql", { soql });
         if (tab) tab.result = result;
@@ -1713,6 +1924,7 @@
         );
         render();
       } catch (e) {
+        clearTabQueryCost(tab);
         if (status) {
           status.textContent = e.message;
           status.className = "status err";

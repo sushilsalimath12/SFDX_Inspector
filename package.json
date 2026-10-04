@@ -190,7 +190,7 @@
     "watch": "tsc -watch -p ./",
     "package": "vsce package --no-dependencies",
     "lint": "tsc --noEmit",
-    "test:unit": "npm run compile && node scripts/job-tracking-unit-test.js",
+    "test:unit": "npm run compile && node scripts/job-tracking-unit-test.js && node scripts/query-cost-unit-test.js",
     "test:smoke": "node scripts/smoke-test.js",
     "test": "npm run test:unit"
   },

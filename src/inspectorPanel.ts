@@ -190,6 +190,11 @@ export async function handleInspectorMessage(
         reply(result);
         break;
       }
+      case "explainSoql": {
+        const { soql } = payload as { soql: string };
+        reply(await api.explainSoql(soql));
+        break;
+      }
       case "listObjects": {
         reply(await api.listSObjects());
         break;

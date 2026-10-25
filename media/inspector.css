@@ -679,6 +679,15 @@ table.data th, table.data td {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+/* Data Export: no truncation — cell grows with content; scroll horizontally if needed */
+.results-panel table.data th,
+.results-panel table.data td {
+  max-width: none;
+  overflow: visible;
+  text-overflow: unset;
+  white-space: nowrap;
+  vertical-align: top;
+}
 table.data th {
   position: sticky;
   top: 0;

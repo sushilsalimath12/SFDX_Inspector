@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.4.2
+
+- Data Export results: stop truncating long cell text with `…` — columns expand to full value (horizontal scroll when needed)
+
+## 1.4.1
+
+- **Query Cost** on Data Export — button next to Run Query; Salesforce explain plans (relative cost, TableScan/Index, cardinality) in a closable dialog; plan prefetched with Run Query for fast open
+
 ## 1.4.0
 
 - **Job Tracking** tab - paste a job Id and auto-detect Bulk API 1.0, Batch Apex, Future, Queueable, or Scheduled Apex

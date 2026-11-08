@@ -221,6 +221,7 @@
     jobResponsePage: 1,
     jobOutputFilter: "",
     resultFilter: "",
+    resultSort: { column: null, dir: "asc" }, // dir: asc | desc
     activityLog: [],
     soqlCollapsed: false,
     navCollapsed: false,
@@ -843,7 +844,7 @@
   function renderExport() {
     const tab = state.exportTabs.find((t) => t.id === state.activeExport) || state.exportTabs[0];
     const result = tab.result;
-    const filtered = result ? filterRecords(result.records, state.resultFilter) : [];
+    const filtered = result ? getSortedFilteredRecords(result.records, state.resultFilter, state.resultSort) : [];
     const filterVal = esc(state.resultFilter || "");
     return `
       <div class="stack">
@@ -921,7 +922,7 @@
                   </div>
                 </div>
                 <div class="grid-wrap ${state.soqlCollapsed ? "grid-wrap-tall" : ""}"><table class="data" id="resultTable"><thead><tr>${result.columns
-                .map((c) => `<th>${esc(c)}</th>`)
+                .map((c) => renderSortableHeader(c))
                 .join("")}</tr></thead><tbody>${filtered
                 .map(
                   (r) =>
@@ -982,6 +983,90 @@
     );
   }
 
+  function sortValue(v) {
+    if (v === null || v === undefined) return null;
+    if (typeof v === "number" && Number.isFinite(v)) return { kind: "num", n: v };
+    if (typeof v === "boolean") return { kind: "num", n: v ? 1 : 0 };
+    if (typeof v === "object") return { kind: "str", s: JSON.stringify(v).toLowerCase() };
+    const s = String(v).trim();
+    if (s === "") return null;
+    const n = Number(s);
+    if (s !== "" && Number.isFinite(n) && /^-?\d+(\.\d+)?([eE][+-]?\d+)?$/.test(s)) {
+      return { kind: "num", n };
+    }
+    const t = Date.parse(s);
+    if (!Number.isNaN(t) && /^\d{4}-\d{2}-\d{2}/.test(s)) return { kind: "num", n: t };
+    return { kind: "str", s: s.toLowerCase() };
+  }
+
+  function compareSortValues(a, b) {
+    if (a === null && b === null) return 0;
+    if (a === null) return 1;
+    if (b === null) return -1;
+    if (a.kind === "num" && b.kind === "num") return a.n - b.n;
+    if (a.kind === "num") return -1;
+    if (b.kind === "num") return 1;
+    return a.s < b.s ? -1 : a.s > b.s ? 1 : 0;
+  }
+
+  function sortRecords(records, sort) {
+    const column = sort?.column;
+    if (!column || !records?.length) return records;
+    const dir = sort.dir === "desc" ? -1 : 1;
+    const indexed = records.map((r, i) => ({ r, i, key: sortValue(r[column]) }));
+    indexed.sort((a, b) => {
+      const cmp = compareSortValues(a.key, b.key);
+      if (cmp !== 0) return cmp * dir;
+      return a.i - b.i;
+    });
+    return indexed.map((x) => x.r);
+  }
+
+  function getSortedFilteredRecords(records, keyword, sort) {
+    return sortRecords(filterRecords(records, keyword), sort);
+  }
+
+  function renderSortableHeader(column) {
+    const active = state.resultSort?.column === column;
+    const dir = active ? state.resultSort.dir : null;
+    const sortClass = active ? (dir === "desc" ? " sorted sorted-desc" : " sorted sorted-asc") : "";
+    const title = active
+      ? `Sorted ${dir === "desc" ? "descending — click for ascending" : "ascending — click for descending"}`
+      : "Sort ascending";
+    // Salesforce-style: ▲ ascending, ▼ descending — only on the active column
+    const arrow = active ? (dir === "desc" ? "▼" : "▲") : "";
+    return `<th class="sortable-th${sortClass}" data-sort-col="${esc(column)}" title="${esc(title)}" role="button" tabindex="0"><span class="th-label">${esc(column)}</span>${
+      arrow ? `<span class="sort-ind" aria-hidden="true">${arrow}</span>` : ""
+    }</th>`;
+  }
+
+  function toggleResultSort(column) {
+    if (!column) return;
+    if (state.resultSort.column === column) {
+      state.resultSort = {
+        column,
+        dir: state.resultSort.dir === "asc" ? "desc" : "asc",
+      };
+    } else {
+      state.resultSort = { column, dir: "asc" };
+    }
+    refreshResultTable();
+  }
+
+  function bindResultSortHeaders(root) {
+    const scope = root || document.getElementById("resultTable") || document;
+    scope.querySelectorAll("th[data-sort-col]").forEach((th) => {
+      const toggle = () => toggleResultSort(th.getAttribute("data-sort-col"));
+      th.addEventListener("click", toggle);
+      th.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          toggle();
+        }
+      });
+    });
+  }
+
   function formatCell(v) {
     if (v === null || v === undefined) return "null";
     if (typeof v === "object") return JSON.stringify(v);
@@ -1024,10 +1109,10 @@
   function getExportFilteredRecords() {
     const tab = currentExportTab();
     if (!tab?.result) return null;
-    const filtered = filterRecords(tab.result.records, state.resultFilter);
+    const filtered = getSortedFilteredRecords(tab.result.records, state.resultFilter, state.resultSort);
     return {
       columns: tab.result.columns,
-      records: filtered.length ? filtered : tab.result.records,
+      records: filtered.length ? filtered : sortRecords(tab.result.records, state.resultSort),
       all: tab.result.records,
     };
   }
@@ -1917,6 +2002,7 @@
         if (tab) tab.result = result;
         state.error = null;
         state.resultFilter = "";
+        state.resultSort = { column: null, dir: "asc" };
         saveQueryToHistory(soql, tag);
         pushLog(
           `SOQL done · ${result.records.length} rows · ${result.elapsedMs} ms · saved as “${tag.trim() || guessQueryTag(soql)}”`,
@@ -1964,6 +2050,8 @@
       });
     }
 
+    bindResultSortHeaders();
+
     bindIdMenu();
 
     bindSoqlAutocomplete();
@@ -1977,7 +2065,7 @@
     const status = document.getElementById("filterStatus");
     const side = document.getElementById("recordCountSide");
     if (!result || !table) return;
-    const filtered = filterRecords(result.records, state.resultFilter);
+    const filtered = getSortedFilteredRecords(result.records, state.resultFilter, state.resultSort);
     if (status) status.textContent = `${filtered.length} / ${result.records.length} shown`;
     if (side) {
       side.innerHTML = `
@@ -1985,6 +2073,11 @@
         <span class="rc-value">${result.records.length}</span>
         <span class="rc-sub">of ${result.totalSize}${state.resultFilter ? ` · filtered ${filtered.length}` : ""}</span>
       `;
+    }
+    const theadRow = table.querySelector("thead tr");
+    if (theadRow) {
+      theadRow.innerHTML = result.columns.map((c) => renderSortableHeader(c)).join("");
+      bindResultSortHeaders(theadRow);
     }
     const tbody = table.querySelector("tbody");
     if (!tbody) return;

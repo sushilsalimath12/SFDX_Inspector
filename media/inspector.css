@@ -696,6 +696,34 @@ table.data th {
   font-weight: 700;
   z-index: 1;
 }
+.results-panel table.data th.sortable-th {
+  cursor: pointer;
+  user-select: none;
+  white-space: nowrap;
+}
+.results-panel table.data th.sortable-th:hover {
+  background: var(--bg-hover);
+}
+.results-panel table.data th.sortable-th .th-label {
+  vertical-align: middle;
+}
+.results-panel table.data th.sortable-th.sorted {
+  color: var(--accent);
+}
+/* Salesforce-style sort arrow beside the field name */
+.results-panel table.data th.sortable-th .sort-ind {
+  display: inline-block;
+  margin-left: 6px;
+  font-size: 9px;
+  line-height: 1;
+  vertical-align: middle;
+  color: var(--accent);
+  opacity: 1;
+}
+.results-panel table.data th.sortable-th.sorted-asc .sort-ind,
+.results-panel table.data th.sortable-th.sorted-desc .sort-ind {
+  font-weight: 700;
+}
 table.data tr:hover td { background: var(--bg-hover); }
 
 .tabs {

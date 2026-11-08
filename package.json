@@ -2,7 +2,7 @@
   "name": "sushil-salesforce-inspector",
   "displayName": "SFDX Inspector",
   "description": "SOQL Export, Import with production write locks, REST Explorer, Org Live Heat Map, and Job Tracking — Bulk API 1.0 and Async Apex job detail inside the editor.",
-  "version": "1.4.2",
+  "version": "1.4.3",
   "publisher": "sushilsalimath",
   "license": "ss",
   "engines": {

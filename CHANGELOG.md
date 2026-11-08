@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.4.3
+
+- Data Export results: click any column header to sort ascending / descending (Salesforce-style ▲ / ▼ on the active column); filter and CSV export keep working
+
 ## 1.4.2
 
 - Data Export results: stop truncating long cell text with `…` — columns expand to full value (horizontal scroll when needed)
